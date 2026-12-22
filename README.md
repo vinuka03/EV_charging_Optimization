@@ -257,3 +257,44 @@ Outputs are stored locally in `data/processed/ml_greedy/`.
 - `comparison.csv` summarizes the aggregate results for both methods.
 
 The driver-stated schedules and daily results were verified to match the original Stage 2 baseline on the held-out dates. All schedules, realized objectives, and capacity and deadline checks were independently verified for both methods.
+
+## Stage 5 — Departure scenario simulation under uncertainty
+
+Run the scenario simulation after completing Stages 1–4.
+
+```bash
+python scripts/departure_scenarios.py
+```
+
+For each of the 37 held-out scheduling dates, the script generates 50 scenarios using the 588 saved Random Forest test predictions. For every vehicle in every scenario, it independently samples one of the 533 validation residuals with replacement using NumPy's seeded random generator (seed 42).
+
+The simulated remaining parking duration is calculated as `max(0, predicted_remaining_min + sampled_residual_min)`. The sampled residual is actual minus predicted remaining duration on a validation session. The simulated departure timestamp is 10:00 local planning time plus this duration. The resulting file contains 29,400 vehicle-scenario records, of which 719 are clipped to zero remaining minutes.
+
+The saved Stage 4 ML-greedy charging blocks are replayed using the shared simulator for each scenario. Departures can truncate charging at their simulated timestamps; the charging schedule, tariff, and power constraints are fixed. A zero-duration scenario retains the vehicle in the batch with zero charging time available. The recorded test departure times are loaded afterward for final recorded-outcome evaluation.
+
+### Expected and recorded test results
+
+The expected total cost and undelivered energy are the sums of the daily means over 50 scenarios. Expected peak power is the mean of the daily instantaneous peak powers across all 1,850 date-scenario evaluations. The maximum observed scenario peak is reported separately.
+
+| Metric | Expected under scenarios | Recorded departures |
+| --- | ---: | ---: |
+| Total electricity cost | USD 1,426.05 | USD 1,455.70 |
+| Mean daily peak power | 55.38 kW | 56.76 kW |
+| Maximum observed peak power | 60.00 kW | 60.00 kW |
+| Total undelivered energy | 3,074.36 kWh | 2,835.56 kWh |
+| Total delivered energy | 8,176.33 kWh | 8,415.13 kWh |
+| Energy fulfillment | 72.67% | 74.80% |
+| Fully charged vehicles (expected count or recorded count) | 358.98 | 380 |
+| Constraint violations | 0 | 0 |
+
+### Reusable scenario files
+
+The generated outputs are stored in `data/processed/departure_scenarios/`.
+
+- `departure_scenarios.csv` is the common scenario input for subsequent scheduling comparisons. The unique key is `date`, `scenario_id`, and `session_id`. Scenario IDs run from 1 to 50 on every date. Each row includes the predicted duration, sampled residual and its validation-session source, and simulated departure timestamp. Later methods can read this exact file with `load_scenarios` in `scripts/departure_scenarios.py`.
+- `scenario_daily_results.csv` contains all 1,850 evaluations of the fixed ML-greedy schedules.
+- `expected_daily_results.csv` contains the 37 daily expectations alongside recorded-outcome metrics.
+- `summary.csv` contains aggregate expected and recorded results.
+- `example_scenario.csv` shows the detailed vehicle-level predictions, sampled residuals, departures, fixed blocks, and simulated energy and cost outcomes for January 21, 2020, scenario 1.
+
+All scenario draws, non-negative durations, daily objectives, and recorded-outcome comparisons were independently verified. The model, prediction files, validation residuals and Stage 4 schedules were preserved.
