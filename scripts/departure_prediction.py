@@ -32,6 +32,22 @@ FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 TARGET = "actual_remaining_min"
 
 
+def build_features(data):
+    """Construct the same five planning-time inputs for training and inference."""
+    arrival = data["connection_time"]
+    return pd.DataFrame({
+        "arrival_minutes_since_midnight": (
+            arrival.dt.hour * 60 + arrival.dt.minute + arrival.dt.second / 60
+        ),
+        "driver_stated_remaining_min": (
+            data["driver_stated_departure_time"] - data["planning_time"]
+        ).dt.total_seconds() / 60,
+        "requested_energy_kwh": data["requested_energy_kwh"],
+        "day_of_week": data["planning_time"].dt.dayofweek,
+        "user_id": data["user_id"],
+    }, index=data.index)
+
+
 def prepare_dataset(input_path, baseline_path):
     """Use exactly the same morning-batch sessions as the verified baseline."""
     sessions = pd.read_csv(
@@ -63,14 +79,7 @@ def prepare_dataset(input_path, baseline_path):
     if len(roster) != len(data) or expected_pairs != baseline_pairs:
         raise ValueError("The reconstructed ML cohort differs from the baseline roster.")
 
-    arrival = data["connection_time"]
-    data["arrival_minutes_since_midnight"] = (
-        arrival.dt.hour * 60 + arrival.dt.minute + arrival.dt.second / 60
-    )
-    data["day_of_week"] = data["planning_time"].dt.dayofweek
-    data["driver_stated_remaining_min"] = (
-        data["driver_stated_departure_time"] - data["planning_time"]
-    ).dt.total_seconds() / 60
+    data[FEATURES] = build_features(data)
 
     # Actual departure is the supervised learning target and evaluation outcome.
     data[TARGET] = (

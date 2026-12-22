@@ -216,3 +216,44 @@ All artifacts are stored locally in `data/processed/departure_prediction/`.
 - `validation_residuals.csv` contains 533 signed residuals, calculated as actual remaining duration minus predicted duration. These can be added to predicted durations in a future uncertainty simulation.
 
 All split assignments, predictions, evaluation metrics, and residuals were independently verified.
+
+## Stage 4 — ML-integrated greedy charging scheduling
+
+Run the comparison after completing Stages 1–3.
+
+```bash
+python scripts/ml_greedy.py
+```
+
+Both methods use the same 37 held-out test dates (2020-01-21 through 2020-03-12) and 588 eligible charging sessions, with 11,250.69 kWh of requested energy.
+
+The script loads the saved Random Forest pipeline, split assignments, and departure predictions. It verifies the saved predictions through inference using the same planning-time feature construction as Stage 3. The model is kept as fitted, with its original training-only preprocessing and regression parameters.
+
+For each test date, the driver-stated method schedules using the original stated departures. The ML method substitutes the saved predicted departure timestamps into the same greedy scheduler. Both methods use the Stage 2 tariffs, fixed 6 kW charger power, 60 kW combined limit, half-hour grid, eight-hour horizon, and contiguous-block allocation rules. Actual departures are used by the shared eligibility and outcome simulation functions.
+
+### Held-out test comparison
+
+| Metric | Driver-stated + Greedy | ML-predicted + Greedy |
+| --- | ---: | ---: |
+| Scheduling instances | 37 | 37 |
+| Eligible sessions | 588 | 588 |
+| Total electricity cost | USD 1,563.81 | USD 1,455.70 |
+| Mean daily peak power | 56.76 kW | 56.76 kW |
+| Maximum peak power | 60.00 kW | 60.00 kW |
+| Total delivered energy | 8,290.67 kWh | 8,415.13 kWh |
+| Total undelivered energy | 2,960.03 kWh | 2,835.56 kWh |
+| Energy fulfillment | 73.69% | 74.80% |
+| Fully charged vehicles | 346 | 380 |
+| Constraint violations | 0 | 0 |
+
+On the held-out cohort, the ML-integrated method reduced cost by 6.91% and undelivered energy by 4.20%. Energy fulfillment increased by 1.11 percentage points, and 34 more vehicles were fully charged.
+
+### Generated comparison files
+
+Outputs are stored locally in `data/processed/ml_greedy/`.
+
+- `charging_schedules.csv` contains all 1,176 vehicle-method schedule and outcome records, including the deadline used for planning.
+- `daily_results.csv` contains 74 daily evaluation records (37 dates per method).
+- `comparison.csv` summarizes the aggregate results for both methods.
+
+The driver-stated schedules and daily results were verified to match the original Stage 2 baseline on the held-out dates. All schedules, realized objectives, and capacity and deadline checks were independently verified for both methods.
