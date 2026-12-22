@@ -86,3 +86,67 @@ All removals were due to missing user inputs and user IDs. The connection date r
 Estimated parking duration is measured from connection time. This criterion retains 27 sessions where the stated departure precedes the user input timestamp, with a positive estimated parking duration.
 
 The generated CSV was independently checked against all original sessions, including earliest input selection, local time offsets, and calculated durations. A second run with the same source file produced a byte-identical CSV.
+
+## Stage 2 — Baseline greedy charging scheduling
+
+Run the baseline with the Stage 1 cleaned CSV available in `data/processed/`.
+
+```bash
+python scripts/baseline_greedy.py
+```
+
+The greedy scheduler is in `scripts/baseline_greedy.py`. The shared instance construction, tariff calculation, and outcome simulation are in `scripts/charging_simulation.py`. The command accepts optional `--input` and `--output-dir` arguments.
+
+### Simulation configuration
+
+| Parameter | Value |
+| --- | --- |
+| Planning time (Los Angeles) | 10:00 a.m. daily |
+| Minimum eligible vehicles | 10 |
+| Planning horizon | 8 hours (until 18:00) |
+| Slot duration | 30 minutes |
+| Charging power per vehicle | 6 kW |
+| Combined power limit | 60 kW |
+| Illustrative tariff, 10:00–12:00 | USD 0.30/kWh |
+| Illustrative tariff, 12:00–15:00 | USD 0.10/kWh |
+| Illustrative tariff, 15:00–18:00 | USD 0.30/kWh |
+
+Each day is an independent morning batch. A session is eligible when the vehicle connected on that same Los Angeles calendar day, remains connected at 10:00, and submitted its user input by 10:00. Every eligible vehicle starts with its full requested energy outstanding. The instances are grouped by local connection date, so each unique session can appear in at most one instance.
+
+The greedy method processes vehicles in ascending order of stated departure time, breaking ties by session ID. It evaluates contiguous blocks starting on the half-hour grid, maximizing scheduled energy up to the request and stated-departure deadline. Among blocks delivering equal energy, it selects the lowest cost, then the earliest start. An already overdue vehicle receives the earliest feasible start and charges as much as possible within that contiguous block and the horizon.
+
+The final slot of a block may be partial to meet the exact requested energy or stated-departure deadline. Charging always occurs at 6 kW, and the combined instantaneous power may reach at most 60 kW.
+
+Actual departure times establish eligibility and evaluate the fixed schedule after planning. The scheduler receives only the session ID, stated departure, and requested energy. In the simulation, charging stops at actual departure, including departures midway through a slot. The electricity cost reflects energy actually delivered at the applicable tariff, peak power is the maximum instantaneous combined power, and undelivered energy is requested energy minus delivered energy. Released capacity is left unused.
+
+### Verified baseline results
+
+| Metric | Value |
+| --- | ---: |
+| Scheduling instances | 242 |
+| Vehicle-instance records | 3,683 |
+| Distinct charging sessions | 3,683 |
+| Duplicate session records | 0 |
+| Vehicles per instance (minimum/mean/median/maximum) | 10 / 15.22 / 15 / 25 |
+| Total requested energy | 67,982.82 kWh |
+| Total delivered energy | 51,567.40 kWh |
+| Total electricity cost | USD 9,710.98 |
+| Maximum daily peak power | 60 kW |
+| Mean daily peak power | 55.44 kW |
+| Total undelivered energy | 16,415.42 kWh |
+| Percentage of requested energy delivered | 75.85% |
+| Fully charged sessions | 2,289 |
+| Unscheduled sessions | 0 |
+| Constraint violations | 0 |
+
+The qualifying instances range from 2019-03-04 through 2020-03-12.
+
+The initial baseline admitted vehicles that had connected on earlier days. Its 3,800 vehicle-instance records included 27 distinct sessions appearing across multiple days, accounting for 39 extra occurrences. The same-day rule excludes 108 prior-day arrivals and removes the 2019-10-08 instance, which now has nine eligible vehicles. All 3,683 remaining sessions are globally unique.
+
+### Generated CSV files
+
+All baseline outputs are generated locally under `data/processed/baseline/`.
+
+- `daily_results.csv` contains the objectives, vehicle counts, and constraint checks for each qualifying day.
+- `charging_schedules.csv` contains every eligible session and its planned block, actual charging outcome, requested/delivered/undelivered energy, and cost. Blank charging timestamps indicate that a block was absent or no energy was delivered.
+- `example_timetable.csv` contains all 16 slots for 2019-03-04, with tariffs, planned and actual power and energy, costs, and the relevant session IDs.
