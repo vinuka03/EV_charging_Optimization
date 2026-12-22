@@ -1,0 +1,10 @@
+# Local datasets and generated data
+/data/raw/
+/data/processed/
+
+# Python environment and bytecode
+/.venv/
+__pycache__/
+*.py[cod]
+
+.DS_Store
