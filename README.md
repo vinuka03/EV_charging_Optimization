@@ -298,3 +298,90 @@ The generated outputs are stored in `data/processed/departure_scenarios/`.
 - `example_scenario.csv` shows the detailed vehicle-level predictions, sampled residuals, departures, fixed blocks, and simulated energy and cost outcomes for January 21, 2020, scenario 1.
 
 All scenario draws, non-negative durations, daily objectives, and recorded-outcome comparisons were independently verified. The model, prediction files, validation residuals and Stage 4 schedules were preserved.
+
+## Stage 6 — NSGA-II charging optimization under uncertainty
+
+The implementation uses the existing 37 held-out dates, 588 vehicle sessions and 50 persisted departure scenarios per date. The original Stage 4 schedules supply the driver-stated and ML-predicted greedy controls.
+
+### Reproduce the evaluation
+
+After completing Stages 1–5, run the single-day smoke test and then the full evaluation.
+
+```bash
+python scripts/optimize_charging.py --date 2020-01-21
+python scripts/optimize_charging.py
+```
+
+`scripts/nsga2.py` implements integer NSGA-II and the vectorized scenario objectives using NumPy. `scripts/optimize_charging.py` loads the common scenarios, schedules the four methods and replays each selected schedule with the original charging simulator.
+
+### Chromosome, capacity and objectives
+
+Each gene refers to a vehicle in ascending session-ID order for its daily instance. Gene 0 denotes no allocation; genes 1–16 represent the half-hour charging start times from 10:00 through 17:30. A scheduled block charges at 6 kW for the requested duration, capped at 18:00, with a partial final slot when required. Charging stops at the simulated departure in each scenario. The planned schedule respects the combined 60 kW capacity, so the realized power also respects the limit.
+
+Of the original ML-greedy charging blocks, 517 of 588 can be represented exactly by this chromosome. Only six entire daily schedules are representable, and their exact chromosomes are used as initial population seeds. Previous greedy blocks shortened by a stated or predicted departure deadline or by capacity cannot be represented by the full-duration start-gene scheme.
+
+For the scenario-aware greedy control, vehicles are ordered by their ML-predicted departures, with ties broken by session ID. Each vehicle receives a feasible start that maximizes expected delivered energy across the 50 scenarios, with expected cost and earlier starts breaking ties. It uses the same full-duration chromosome and capacity rules as NSGA-II and seeds every daily population.
+
+NSGA-II minimizes expected electricity cost, expected instantaneous daily peak and expected undelivered energy, using the following fixed configuration.
+
+| Parameter | Value |
+| --- | --- |
+| Population size | 100 |
+| Generations | 100 |
+| Random seed | 42, reset for each independent date |
+| Selection | Binary tournament, nondomination rank and crowding distance |
+| Crossover | Uniform integer crossover, probability 0.90 per pair |
+| Mutation | Random integer reset, probability 1/number of vehicles per gene |
+| Capacity repair | Move a conflicting start to the nearest feasible slot or set it to 0 |
+
+The evaluator precomputes each vehicle/start choice's expected energy and cost and scenario-specific slot occupancy. Its vectorized objective calculation reproduces the shared simulator, including partial charging and the tariff intersections.
+
+### Daily schedule selection
+
+The three expected objectives are min-max normalized across the final nondominated front. Among Pareto solutions whose expected undelivered energy is at most the original ML-greedy baseline, the solution with the smallest equally weighted mean normalized score is selected. Ties favor lower unmet energy, cost, peak and solution index, in that order. A date with no eligible Pareto solution retains its original ML-greedy schedule.
+
+All 37 selected schedules met the expected fulfillment requirement, and zero baseline schedules were retained. Recorded test departures are loaded only after every daily optimization and schedule selection is finished.
+
+### Expected scenario performance
+
+| Metric | Driver-stated + Greedy | ML + Greedy | ML + Scenario-aware Greedy | ML + NSGA-II |
+| --- | ---: | ---: | ---: | ---: |
+| Total electricity cost (USD) | 1,533.49 | 1,426.05 | 2,014.05 | 1,672.09 |
+| Mean daily peak power (kW) | 56.27 | 55.38 | 58.63 | 45.30 |
+| Maximum observed peak (kW) | 60.00 | 60.00 | 60.00 | 54.00 |
+| Undelivered energy (kWh) | 3,182.05 | 3,074.36 | 1,691.22 | 2,842.94 |
+| Energy fulfillment | 71.72% | 72.67% | 84.97% | 74.73% |
+| Expected fully charged vehicles | 309.80 | 358.98 | 452.70 | 356.94 |
+| Constraint violations | 0 | 0 | 0 | 0 |
+
+Expected totals sum the daily scenario means. Mean daily peak is the mean of the 1,850 daily scenario peaks for each method.
+
+### Recorded departure performance
+
+| Metric | Driver-stated + Greedy | ML + Greedy | ML + Scenario-aware Greedy | ML + NSGA-II |
+| --- | ---: | ---: | ---: | ---: |
+| Total electricity cost (USD) | 1,563.81 | 1,455.70 | 2,052.22 | 1,740.98 |
+| Mean daily peak power (kW) | 56.76 | 56.76 | 59.68 | 45.89 |
+| Maximum peak (kW) | 60.00 | 60.00 | 60.00 | 54.00 |
+| Undelivered energy (kWh) | 2,960.03 | 2,835.56 | 1,506.23 | 2,589.76 |
+| Energy fulfillment | 73.69% | 74.80% | 86.61% | 76.98% |
+| Fully charged vehicles | 346 | 380 | 479 | 370 |
+| Constraint violations | 0 | 0 | 0 | 0 |
+
+Compared with ML-greedy, the NSGA-II compromise reduced expected mean daily peak power by 18.21% and expected unmet energy by 7.53%, with a 17.25% increase in expected cost. Compared with scenario-aware greedy, it reduced expected cost by 16.98% and peak power by 22.73%, with higher expected unmet energy.
+
+### Generated files
+
+The full results are saved locally under `data/processed/nsga2/`.
+
+- `charging_schedules.csv` — 2,352 vehicle-method schedules, expected outcomes and recorded charging outcomes.
+- `daily_results.csv` — 148 daily comparisons of expected and recorded objectives.
+- `scenario_daily_results.csv` — 7,400 daily scenario evaluations across four methods.
+- `comparison.csv` — aggregate expected and recorded results for all four methods.
+- `pareto_fronts.csv` — 3,654 nondominated chromosomes with their objective values, normalized scores and selection flags.
+- `chromosome_order.csv` — session mapping for the genes of each daily chromosome.
+- `convergence_history.csv` — initial population and 100 generations for every date (3,737 records).
+- `selection_details.csv` — baseline representability, seeding, fulfillment checks and fallback decisions.
+- `constraint_verification.csv` — planned and realized constraint checks for scenarios and recorded departures.
+
+The January 21 smoke test was verified before the full evaluation. All Pareto objective vectors and selected-schedule outcomes were independently recomputed. The original Stage 4 recorded results and Stage 5 ML-greedy scenario results were reproduced, and checksums confirmed that previous experimental artifacts were preserved.
