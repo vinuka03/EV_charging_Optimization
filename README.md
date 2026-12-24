@@ -385,3 +385,40 @@ The full results are saved locally under `data/processed/nsga2/`.
 - `constraint_verification.csv` — planned and realized constraint checks for scenarios and recorded departures.
 
 The January 21 smoke test was verified before the full evaluation. All Pareto objective vectors and selected-schedule outcomes were independently recomputed. The original Stage 4 recorded results and Stage 5 ML-greedy scenario results were reproduced, and checksums confirmed that previous experimental artifacts were preserved.
+
+## Stage 8 — Local FastAPI coursework demo
+
+The API reads the saved Stage 3 predictions, Stage 4 greedy schedules, Stage 5 scenarios, and Stage 6–7 comparison files from `data/processed/`. For a live request, it runs the existing daily NSGA-II optimizer with the same fitness function, seed, and selection rule, then replays the selected schedule on the 50 saved scenarios. Recorded-departure metrics are available through the saved comparison endpoint. The live endpoint uses planning data and simulated departures.
+
+### Start the demo
+
+From the repository root, activate your coursework virtual environment and install the API dependencies. The demo was verified on Python 3.14.5.
+
+```bash
+python -m pip install -r requirements-api.txt
+python -m uvicorn --app-dir scripts demo_api:app --host 127.0.0.1 --port 8000
+```
+
+Open [Swagger UI](http://127.0.0.1:8000/docs). The OpenAPI schema is available at [`/openapi.json`](http://127.0.0.1:8000/openapi.json).
+
+### Walkthrough for January 21, 2020
+
+1. Expand **GET /dates**, select **Try it out**, and execute. January 21 is one of 37 test dates and has 16 eligible vehicles.
+2. Expand **POST /optimize**, select **Try it out**, and execute this request.
+
+   ```json
+   {"date": "2020-01-21"}
+   ```
+
+   The live run selects Pareto schedule **#82**. The response's `expected` block reports **USD 48.62**, **44.76 kW** expected peak, **65.04 kWh** undelivered, and **78.80%** fulfillment. `constraints` reports zero violations across the 50 scenarios and a maximum realized peak of 48 kW.
+3. In the `schedule` array, find station `2-39-123-23`. Its planned block runs **11:30–14:50** Los Angeles time, with **20.00 kWh** planned and **18.21 kWh** expected to be delivered. The array includes every eligible session. A session with no planned block has null start and end times.
+4. Expand **GET /results**, enter `2020-01-21` in the optional `date` field, and execute. Use `expected_scenarios` to compare with the live run. `recorded_departures` shows the separate saved outcomes using actual departures. Leave `date` blank for the aggregate comparison across all 37 dates.
+
+| January 21 expected scenarios | Cost (USD) | Peak (kW) | Undelivered (kWh) |
+| --- | ---: | ---: | ---: |
+| Driver-stated + Greedy | 42.74 | 57.96 | 82.88 |
+| ML + Greedy | 42.52 | 55.20 | 67.43 |
+| ML + Scenario-aware Greedy | 57.85 | 58.92 | 25.96 |
+| ML + NSGA-II | 48.62 | 44.76 | 65.04 |
+
+A request for `2020-01-20` returns HTTP 404 because it is outside the held-out scheduling instances.
