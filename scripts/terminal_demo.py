@@ -1,4 +1,4 @@
-"""Interactive Rich presentation of the saved experiments and a live NSGA-II run."""
+"""Interactive Rich presentation of the saved experiments and a live DEAP NSGA-II run."""
 
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -19,20 +19,16 @@ from charging_simulation import (
     CHARGER_POWER_KW, MAX_POWER_KW, SLOT_MINUTES, TIMEZONE, ChargingInterval, TimeSlot,
     charging_duration, interval_energy, make_slots, summarize_slot,
 )
-from demo_api import DemoData, SAVED_RESULTS, load_demo_data
+from demo_data import DemoData, SAVED_RESULTS, load_demo_data
 from ml_greedy import DRIVER_METHOD, ML_METHOD, verify_model_predictions
 from nsga2 import GENERATIONS, MAX_ACTIVE, OBJECTIVE_TOLERANCE, POPULATION_SIZE, RANDOM_SEED
 from optimize_charging import (
-    DEFAULT_INPUT, DEFAULT_PREDICTION_DIR, NSGA_METHOD, optimize_day, scenario_matrix,
+    DEFAULT_INPUT, DEFAULT_PREDICTION_DIR, METHOD_LABELS, NSGA_METHOD, optimize_day, scenario_matrix,
 )
 
 
 DEFAULT_DATE = "2020-01-21"
-METHODS = {
-    DRIVER_METHOD: "Traditional Greedy",
-    ML_METHOD: "ML + Greedy",
-    NSGA_METHOD: "ML + NSGA-II",
-}
+METHODS = {key: METHOD_LABELS[key] for key in (DRIVER_METHOD, ML_METHOD, NSGA_METHOD)}
 OBJECTIVES = [
     ("Electricity cost (USD)", "electricity_cost_usd"),
     ("Peak power (kW)", "peak_power_kw"),
@@ -303,7 +299,8 @@ def verify_live(data, date, live):
         raise ValueError("The live chromosome differs from the saved vehicle allocations.")
     details = pd.read_csv(SAVED_RESULTS / "selection_details.csv").set_index("date").loc[date]
     if (
-        details["selected_pareto_id"] != live.selection["selected_pareto_id"]
+        (live.chromosome is not None and details["selected_pareto_id"] != live.selection["selected_pareto_id"])
+        or details["baseline_retained"] != live.selection["baseline_retained"]
         or details["pareto_solution_count"] != live.selection["pareto_solution_count"]
         or live.history[0]["population_size"] != POPULATION_SIZE
         or live.history[-1]["generation"] != GENERATIONS
@@ -374,7 +371,7 @@ def show_matrix(console, live):
 
 
 def show_ga_summary(console, live, saved_day):
-    section(console, 6, "GA optimization summary")
+    section(console, 6, "DEAP NSGA-II optimization summary")
     console.print("[bold magenta]LIVE[/]  ·  Selected chromosome in vehicle order")
     if live.chromosome is None:
         console.print("ML baseline retained. No Pareto chromosome was selected.")
@@ -400,8 +397,8 @@ def show_ga_summary(console, live, saved_day):
     ]:
         stats.add_row(label, str(value))
     console.print(stats)
-    changes = table(console, "Expected objectives  ·  Saved ML + Greedy versus live NSGA-II", [
-        ("Metric", "left"), ("ML + Greedy", "right"), ("ML + NSGA-II", "right"), ("Change", "right")
+    changes = table(console, "Expected objectives  ·  Saved ML + Greedy versus live DEAP NSGA-II", [
+        ("Metric", "left"), ("ML + Greedy", "right"), (METHOD_LABELS[NSGA_METHOD], "right"), ("Change", "right")
     ])
     baseline = saved_day.loc[saved_day["method"] == ML_METHOD].iloc[0]
     for label, field in OBJECTIVES:
@@ -426,8 +423,8 @@ def main():
     show_inputs(console, vehicles, slots[0].start)
     show_results(console, data, date)
 
-    section(console, 4, "GA-optimized charging timetable")
-    console.print("[bold magenta]LIVE[/]  ·  Running NSGA-II and replaying the saved scenarios…")
+    section(console, 4, "DEAP NSGA-II charging timetable")
+    console.print("[bold magenta]LIVE[/]  ·  Running DEAP NSGA-II and replaying the saved scenarios…")
     live = run_live(data, date, vehicles, forecasts)
     console.print("[green]Schedule and expected outcomes verified against Stage 6.[/green]")
     show_schedule(console, live)

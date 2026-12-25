@@ -11,6 +11,9 @@ from matplotlib.colors import Normalize
 from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import MaxNLocator, StrMethodFormatter
+
+from optimize_charging import DRIVER_METHOD, METHOD_LABELS, ML_METHOD, NSGA_METHOD, SCENARIO_GREEDY
 
 
 DATA = Path(__file__).resolve().parents[1] / "data/processed"
@@ -18,13 +21,8 @@ DEFAULT_INPUT = DATA / "nsga2"
 DEFAULT_OUTPUT = DATA / "results_analysis"
 EXAMPLE_DATE = "2020-01-21"
 TOLERANCE = 1e-7
-METHOD_LABELS = {
-    "driver_stated_greedy": "Driver-stated + Greedy",
-    "ml_predicted_greedy": "ML + Greedy",
-    "ml_scenario_aware_greedy": "ML + Scenario-aware Greedy",
-    "ml_nsga_ii": "ML + NSGA-II",
-}
-BASELINES = ["ml_predicted_greedy", "ml_scenario_aware_greedy"]
+PRIMARY_METHODS = [DRIVER_METHOD, ML_METHOD, NSGA_METHOD]
+BASELINES = [ML_METHOD, SCENARIO_GREEDY]
 OBJECTIVES = [
     ("electricity_cost_usd", "Electricity cost", "USD"),
     ("peak_power_kw", "Daily peak power", "kW"),
@@ -32,6 +30,7 @@ OBJECTIVES = [
 ]
 PLOT_STYLE = {
     "font.family": "DejaVu Sans",
+    "pdf.fonttype": 42,
     "font.size": 10,
     "axes.spines.top": False,
     "axes.spines.right": False,
@@ -103,7 +102,7 @@ def paired_daily_comparisons(daily):
         for column, label, unit in OBJECTIVES:
             paired = daily.pivot(index="date", columns="method", values=f"{evaluation}_{column}")
             for baseline in BASELINES:
-                differences = paired["ml_nsga_ii"] - paired[baseline]
+                differences = paired[NSGA_METHOD] - paired[baseline]
                 if not np.isfinite(differences).all():
                     raise ValueError(f"Non-finite paired differences for {evaluation} {label}.")
                 rows.append({
@@ -136,7 +135,7 @@ def january_example(fronts, selections, history, daily):
     np.testing.assert_allclose(scores, front["normalized_compromise_score"], rtol=0, atol=TOLERANCE)
 
     days = daily.loc[daily["date"] == EXAMPLE_DATE].set_index("method")
-    baseline = days.loc["ml_predicted_greedy"]
+    baseline = days.loc[ML_METHOD]
     threshold = baseline["expected_undelivered_energy_kwh"]
     eligible = front["expected_undelivered_energy_kwh"].le(threshold + TOLERANCE)
     if (
@@ -151,7 +150,7 @@ def january_example(fronts, selections, history, daily):
         raise ValueError("The January 21 selection does not match its recorded rule.")
     np.testing.assert_allclose(
         selected[columns].to_numpy(float),
-        days.loc["ml_nsga_ii", columns].to_numpy(float), rtol=0, atol=TOLERANCE,
+        days.loc[NSGA_METHOD, columns].to_numpy(float), rtol=0, atol=TOLERANCE,
     )
     final_columns = [
         "compromise_expected_cost_usd", "compromise_expected_peak_kw",
@@ -162,6 +161,49 @@ def january_example(fronts, selections, history, daily):
         rtol=0, atol=TOLERANCE,
     )
     return front, selected, history, baseline
+
+
+def save_figure(fig, path):
+    """Export a print-resolution image and a scalable PDF with embedded fonts."""
+    fig.savefig(path, dpi=300, facecolor="white")
+    fig.savefig(path.with_suffix(".pdf"), format="pdf", facecolor="white")
+    plt.close(fig)
+
+
+def plot_comparison(table, evaluation, path):
+    """Plot the three coursework approaches using verified aggregate values."""
+    metrics = [
+        ("(a) Total electricity cost (USD)", "total_electricity_cost_usd"),
+        ("(b) Mean daily peak power (kW)", "mean_daily_peak_power_kw"),
+        ("(c) Total undelivered energy (kWh)", "total_undelivered_energy_kwh"),
+    ]
+    rows = table.set_index("method").loc[[METHOD_LABELS[key] for key in PRIMARY_METHODS]]
+    if not rows["scheduling_instances"].eq(37).all() or not rows["eligible_vehicle_count"].eq(588).all():
+        raise ValueError("The coursework figures require the entire held-out test cohort.")
+    colors = ["#46688A", "#C57924", "#007C72"]
+    labels = ["Traditional\nGreedy", "ML +\nGreedy", "ML +\nNSGA-II"]
+    title = (
+        "Expected performance under uncertainty" if evaluation == "expected"
+        else "Performance using recorded departures"
+    )
+    with plt.rc_context(PLOT_STYLE):
+        fig, axes = plt.subplots(1, 3, figsize=(12.6, 4.8))
+        fig.subplots_adjust(left=0.06, right=0.99, bottom=0.16, top=0.75, wspace=0.25)
+        fig.text(0.06, 0.91, title, fontsize=17, weight="bold")
+        fig.text(0.06, 0.846, "37 test dates   |   588 sessions   |   ML + NSGA-II uses DEAP",
+                 fontsize=10, color="#475569")
+        for ax, (heading, column) in zip(axes, metrics):
+            values = rows[column].to_numpy()
+            bars = ax.bar(range(3), values, width=0.62, color=colors)
+            ax.set_title(heading, fontsize=11, loc="left", fontweight="bold", pad=12)
+            ax.set_xticks(range(3), labels)
+            ax.set_ylim(0, max(values) * 1.2)
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
+            ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+            ax.tick_params(axis="both", length=0, pad=6)
+            ax.grid(axis="y")
+            ax.bar_label(bars, fmt="{:,.2f}", padding=4, fontsize=10, fontweight="bold")
+        save_figure(fig, path)
 
 
 def plot_pareto(front, selected, baseline, path):
@@ -192,7 +234,7 @@ def plot_pareto(front, selected, baseline, path):
             bbox={"boxstyle": "round,pad=0.35", "fc": "white", "ec": "#dbe2ec"},
             zorder=6,
         )
-        fig.suptitle("January 21, 2020  |  Final Pareto front", fontsize=16, fontweight="bold")
+        fig.suptitle("January 21, 2020  |  DEAP NSGA-II Pareto front", fontsize=16, fontweight="bold")
         ax.set_title(
             f"{eligible.sum()} of {len(front)} schedules met the "
             f"{baseline['expected_energy_fulfillment_pct']:.2f}% fulfillment requirement",
@@ -209,8 +251,7 @@ def plot_pareto(front, selected, baseline, path):
         ax.legend(handles=handles, loc="upper left", frameon=True, fontsize=8.5)
         colorbar = fig.colorbar(points, ax=ax, pad=0.025)
         colorbar.set_label("Expected undelivered energy (kWh)")
-        fig.savefig(path, dpi=240, facecolor="white")
-        plt.close(fig)
+        save_figure(fig, path)
 
 
 def plot_convergence(history, path):
@@ -222,7 +263,7 @@ def plot_convergence(history, path):
     with plt.rc_context(PLOT_STYLE):
         fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8.6, 7.2))
         fig.subplots_adjust(top=0.81, bottom=0.10, left=0.13, right=0.97, hspace=0.45)
-        fig.text(0.13, 0.956, "January 21, 2020  |  NSGA-II convergence",
+        fig.text(0.13, 0.956, "January 21, 2020  |  DEAP NSGA-II convergence",
                  fontsize=16, fontweight="bold")
         fig.text(0.13, 0.918, "Generation 0 is the initial population. Each dashed line is an independent minimum.",
                  fontsize=9.5)
@@ -246,28 +287,32 @@ def plot_convergence(history, path):
         handles, labels = axes[0].get_legend_handles_labels()
         fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.12, 0.893),
                    ncol=2, frameon=False, fontsize=9)
-        fig.savefig(path, dpi=240, facecolor="white")
-        plt.close(fig)
+        save_figure(fig, path)
 
 
 def build_summary(tables, selections, front, selected, history, baseline):
     expected = tables["expected"].set_index("method")
-    nsga = expected.loc[METHOD_LABELS["ml_nsga_ii"]]
-    ml = expected.loc[METHOD_LABELS["ml_predicted_greedy"]]
-    scenario = expected.loc[METHOD_LABELS["ml_scenario_aware_greedy"]]
+    nsga = expected.loc[METHOD_LABELS[NSGA_METHOD]]
+    ml = expected.loc[METHOD_LABELS[ML_METHOD]]
+    scenario = expected.loc[METHOD_LABELS[SCENARIO_GREEDY]]
     best_unrestricted = front.loc[front["normalized_compromise_score"].idxmin()]
     start = history.iloc[0]
     finish = history.iloc[-1]
-    return f"""# Stage 7 — Results analysis
+    return f"""# Stage 7 — DEAP NSGA-II results
 
-The four methods were compared on the same 37 test dates and 588 sessions. Expected results use the 50 saved departure scenarios per date, and recorded results use actual departures. Expected totals sum the daily scenario means. All methods had zero constraint violations in both evaluations.
+All four methods used the same 37 test dates, 588 vehicle sessions and 50 saved scenarios per date. Expected totals sum daily scenario means. Mean daily peak averages the instantaneous peak of each run. The recorded evaluation replays the selected schedules using recorded departures. All four methods had zero violations in both evaluations.
 
-## What each method did best
+## Trade-offs
 
-- **Driver-stated + Greedy** ranked second-lowest in total electricity cost in both evaluations. It used driver estimates as its departure deadlines.
-- **ML + Greedy** had the lowest total cost and higher fulfillment than driver-stated greedy in both evaluations.
-- **ML + Scenario-aware Greedy** had the highest fulfillment and lowest undelivered energy, with the highest total cost and mean daily peak.
-- **ML + NSGA-II** had the lowest mean and maximum daily peaks. Against ML + Greedy, it cut expected mean daily peak by {ml['mean_daily_peak_power_kw'] - nsga['mean_daily_peak_power_kw']:.2f} kW and expected undelivered energy by {ml['total_undelivered_energy_kwh'] - nsga['total_undelivered_energy_kwh']:.2f} kWh at an added expected cost of USD {nsga['total_electricity_cost_usd'] - ml['total_electricity_cost_usd']:.2f}. Against scenario-aware greedy, it saved USD {scenario['total_electricity_cost_usd'] - nsga['total_electricity_cost_usd']:.2f} in expected cost and left {nsga['total_undelivered_energy_kwh'] - scenario['total_undelivered_energy_kwh']:,.2f} kWh more energy undelivered. Recorded totals show the same trade-offs.
+- **Traditional Greedy** used driver-stated deadlines and had the second-lowest total cost in both evaluations.
+- **ML + Greedy** had the lowest total cost and higher energy fulfillment than Traditional Greedy.
+- **ML + Scenario-aware Greedy** served the most requested energy, at the highest cost and mean daily peak.
+- **ML + DEAP NSGA-II** had the lowest mean daily peak. Against ML + Greedy it reduced expected mean daily peak by {ml['mean_daily_peak_power_kw'] - nsga['mean_daily_peak_power_kw']:.2f} kW and undelivered energy by {ml['total_undelivered_energy_kwh'] - nsga['total_undelivered_energy_kwh']:.2f} kWh at an additional expected cost of USD {nsga['total_electricity_cost_usd'] - ml['total_electricity_cost_usd']:.2f}. Against scenario-aware greedy, DEAP saved USD {scenario['total_electricity_cost_usd'] - nsga['total_electricity_cost_usd']:.2f} and left {nsga['total_undelivered_energy_kwh'] - scenario['total_undelivered_energy_kwh']:,.2f} kWh more energy undelivered. All four methods reached the 60 kW limit at least once.
+
+The two report figures show the three primary coursework methods. The comparison tables also include the scenario-aware control.
+
+- [Expected performance](expected_performance.png) · [Vector PDF](expected_performance.pdf)
+- [Recorded performance](recorded_performance.png) · [Vector PDF](recorded_performance.pdf)
 
 ## January 21, 2020
 
@@ -279,7 +324,7 @@ The dashed curves in the convergence figure track each objective's minimum indep
 
 ## Limitations
 
-The start-slot chromosome fixes charging duration from requested energy and the horizon. It cannot reproduce every earlier greedy block that was shortened by a departure deadline or capacity. It represented {selections['ml_baseline_representable_vehicles'].sum()} of {selections['eligible_vehicle_count'].sum()} ML-greedy blocks and {selections['ml_baseline_seed_used'].sum()} full daily schedules exactly. NSGA-II was evaluated with one random seed (42), so these results do not estimate variation between GA seeds.
+The start-slot chromosome fixes charging duration from requested energy and the horizon. It cannot reproduce every earlier greedy block that was shortened by a departure deadline or capacity. It represented {selections['ml_baseline_representable_vehicles'].sum()} of {selections['eligible_vehicle_count'].sum()} ML-greedy blocks and {selections['ml_baseline_seed_used'].sum()} full daily schedules exactly. DEAP NSGA-II was evaluated with one random seed (42), so these results do not estimate variation between GA seeds.
 
 The paired table uses NSGA-II minus the comparator on each date, so a negative median favors NSGA-II. Differences within {TOLERANCE:g} of zero in the reported unit are ties.
 
@@ -289,6 +334,33 @@ The paired table uses NSGA-II minus the comparator on each date, so a negative m
 - [Pareto figure](pareto_2020-01-21.png)
 - [Convergence figure](convergence_2020-01-21.png)
 """
+
+
+def compare_implementations(input_dir, output_dir):
+    """Report the old and new single-seed results when the archive is available."""
+    archive = input_dir.parent / "nsga2_numpy_original" / "comparison.csv"
+    if not archive.exists():
+        return
+    old = pd.read_csv(archive).set_index(["method", "evaluation"])
+    current = pd.read_csv(input_dir / "comparison.csv").set_index(["method", "evaluation"])
+    records = []
+    for evaluation in ["expected", "recorded"]:
+        for field in [
+            "total_electricity_cost_usd", "mean_daily_peak_power_kw",
+            "maximum_peak_power_kw", "total_undelivered_energy_kwh", "energy_fulfillment_pct",
+        ]:
+            original = old.at[("ml_nsga_ii", evaluation), field]
+            deap_value = current.at[(NSGA_METHOD, evaluation), field]
+            records.append({
+                "evaluation": evaluation,
+                "metric": field,
+                "original_numpy": original,
+                "deap": deap_value,
+                "deap_minus_original": deap_value - original,
+            })
+    pd.DataFrame(records).to_csv(
+        output_dir / "optimizer_migration.csv", index=False, float_format="%.10f"
+    )
 
 
 def run_analysis(input_dir, output_dir):
@@ -305,11 +377,15 @@ def run_analysis(input_dir, output_dir):
 
     output_dir.mkdir(parents=True, exist_ok=True)
     for evaluation, table in tables.items():
+        plot_comparison(table, evaluation, output_dir / f"{evaluation}_performance.png")
         table.to_csv(output_dir / f"{evaluation}_comparison.csv", index=False, float_format="%.10f")
     paired.to_csv(output_dir / "paired_daily_comparison.csv", index=False, float_format="%.10f")
     plot_pareto(front, selected, baseline, output_dir / f"pareto_{EXAMPLE_DATE}.png")
     plot_convergence(history, output_dir / f"convergence_{EXAMPLE_DATE}.png")
+    compare_implementations(input_dir, output_dir)
     summary = build_summary(tables, selections, front, selected, history, baseline)
+    if (output_dir / "optimizer_migration.csv").exists():
+        summary += "- [Archived NumPy and DEAP results](optimizer_migration.csv)\n"
     (output_dir / "summary.md").write_text(summary, encoding="utf-8")
     print(f"Verified and saved Stage 7 tables, figures, and summary to {output_dir}")
 

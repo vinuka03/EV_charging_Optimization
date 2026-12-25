@@ -1,5 +1,8 @@
-"""Integer NSGA-II and vectorized objectives for contiguous EV charging blocks."""
+"""DEAP integer NSGA-II and vectorized objectives for contiguous EV charging blocks."""
 
+import random
+
+from deap import algorithms, base, creator, tools
 import numpy as np
 
 from charging_simulation import (
@@ -152,83 +155,6 @@ def scenario_greedy(objectives, predicted_order):
     return chromosome
 
 
-def nondominated_fronts(values):
-    """Fast nondominated sorting for three minimization objectives."""
-    rounded = np.round(values, 9)
-    dominates = (
-        (rounded[:, None, :] <= rounded[None, :, :]).all(axis=2)
-        & (rounded[:, None, :] < rounded[None, :, :]).any(axis=2)
-    )
-    dominated_by = dominates.sum(axis=0)
-    fronts = []
-    front = np.flatnonzero(dominated_by == 0)
-    while len(front):
-        fronts.append(front)
-        dominated_by[front] = -1
-        dominated_by -= dominates[front].sum(axis=0)
-        front = np.flatnonzero(dominated_by == 0)
-    return fronts
-
-
-def crowding_distance(values, front):
-    """NSGA-II normalized crowding distance within one nondominated front."""
-    distance = np.zeros(len(front))
-    if len(front) <= 2:
-        return np.full(len(front), np.inf)
-    objectives = np.round(values[front], 9)
-    for column in range(objectives.shape[1]):
-        order = np.argsort(objectives[:, column], kind="stable")
-        sorted_values = objectives[order, column]
-        span = sorted_values[-1] - sorted_values[0]
-        if span == 0:
-            continue
-        distance[order[[0, -1]]] = np.inf
-        distance[order[1:-1]] += (sorted_values[2:] - sorted_values[:-2]) / span
-    return distance
-
-
-def rank_and_crowding(values, fronts):
-    ranks = np.empty(len(values), dtype=int)
-    crowding = np.empty(len(values))
-    for rank, front in enumerate(fronts):
-        ranks[front] = rank
-        crowding[front] = crowding_distance(values, front)
-    return ranks, crowding
-
-
-def select_survivors(population, values):
-    fronts = nondominated_fronts(values)
-    ranks, crowding = rank_and_crowding(values, fronts)
-    # Elitist environmental selection: rank first, then largest crowding distance.
-    survivors = np.lexsort((-crowding, ranks))[:POPULATION_SIZE]
-    return population[survivors], values[survivors], ranks[survivors], crowding[survivors]
-
-
-def make_offspring(population, ranks, crowding, objectives, rng):
-    """Binary tournament, uniform integer crossover, and random-reset mutation."""
-    candidates = rng.integers(len(population), size=(POPULATION_SIZE, 2))
-    a, b = candidates.T
-    a_wins = (ranks[a] < ranks[b]) | (
-        (ranks[a] == ranks[b]) & (crowding[a] > crowding[b])
-    )
-    tied = (ranks[a] == ranks[b]) & (crowding[a] == crowding[b])
-    a_wins |= tied & (rng.random(POPULATION_SIZE) < 0.5)
-    offspring = population[np.where(a_wins, a, b)].copy()
-    first, second = offspring[::2], offspring[1::2]
-    swap = (
-        (rng.random((len(first), 1)) < CROSSOVER_PROBABILITY)
-        & (rng.random(first.shape) < 0.5)
-    )
-    first_values = first.copy()
-    first[swap] = second[swap]
-    second[swap] = first_values[swap]
-    mutate = rng.random(offspring.shape) < 1 / objectives.n_vehicles
-    # Adding a nonzero offset modulo the gene alphabet changes every mutated gene.
-    offsets = rng.integers(1, objectives.n_slots + 1, size=mutate.sum())
-    offspring[mutate] = (offspring[mutate] + offsets) % (objectives.n_slots + 1)
-    return objectives.repair(offspring, rng)
-
-
 def compromise_scores(values):
     """Equal-weight min-max normalization across the entire Pareto front."""
     low = values.min(axis=0)
@@ -249,13 +175,12 @@ def choose_compromise(values, baseline_undelivered):
     return chosen, scores
 
 
-def history_row(generation, values, baseline_undelivered):
-    front = values[nondominated_fronts(values)[0]]
+def history_row(generation, population, front, baseline_undelivered):
     chosen, scores = choose_compromise(front, baseline_undelivered)
     best = front.min(axis=0)
     return {
         "generation": generation,
-        "population_size": len(values),
+        "population_size": len(population),
         "pareto_size": len(front),
         "minimum_expected_cost_usd": best[0],
         "minimum_expected_peak_kw": best[1],
@@ -268,31 +193,69 @@ def history_row(generation, values, baseline_undelivered):
     }
 
 
-def optimize(objectives, seeds, baseline_undelivered, rng):
-    """Run 100 generations of elitist NSGA-II with a population of 100."""
-    population = rng.integers(
-        0, objectives.n_slots + 1,
-        size=(POPULATION_SIZE, objectives.n_vehicles), dtype=np.int16,
-    )
-    population = objectives.repair(population, rng)
+# DEAP uses a negative weight for each objective we minimize.
+creator.create("FitnessMin", base.Fitness, weights=(-1.0, -1.0, -1.0))
+creator.create("Individual", list, fitness=creator.FitnessMin)
+
+
+def build_toolbox(objectives, repair_rng):
+    """Register DEAP's integer chromosome and NSGA-II operators for this date."""
+    toolbox = base.Toolbox()
+    toolbox.register("gene", random.randint, 0, objectives.n_slots)
+    toolbox.register("individual", tools.initRepeat, creator.Individual,
+                     toolbox.gene, n=objectives.n_vehicles)
+    toolbox.register("population", tools.initRepeat, list, toolbox.individual)
+    toolbox.register("evaluate", objectives.evaluate)
+    toolbox.register("repair", objectives.repair, rng=repair_rng)
+    toolbox.register("parents", tools.selTournamentDCD)
+    toolbox.register("mate", tools.cxUniform, indpb=0.5)
+    toolbox.register("mutate", tools.mutUniformInt, low=0, up=objectives.n_slots,
+                     indpb=1 / objectives.n_vehicles)
+    toolbox.register("select", tools.selNSGA2, nd="log")
+    return toolbox
+
+
+def repair_and_evaluate(toolbox, population):
+    """Batch the expensive numerical work, keeping DEAP individuals and fitness."""
+    repaired = toolbox.repair(np.asarray(population, dtype=np.int16))
+    values = toolbox.evaluate(repaired)
+    for individual, genes, fitness in zip(population, repaired, values, strict=True):
+        individual[:] = genes.tolist()
+        individual.fitness.values = tuple(map(float, fitness))
+
+
+def optimize(objectives, seeds, baseline_undelivered):
+    """Run DEAP NSGA-II with the same configuration for each independent date."""
+    random.seed(RANDOM_SEED)  # DEAP's standard operators use Python's random module.
+    toolbox = build_toolbox(objectives, np.random.default_rng(RANDOM_SEED))
+    population = toolbox.population(n=POPULATION_SIZE)
     for index, seed in enumerate(seeds):
         if not objectives.feasible(seed).all():
             raise ValueError("An initialization seed violates the capacity constraint.")
-        population[index] = seed
-    values = objectives.evaluate(population)
-    ranks, crowding = rank_and_crowding(values, nondominated_fronts(values))
-    history = [history_row(0, values, baseline_undelivered)]
-    for generation in range(1, GENERATIONS + 1):
-        offspring = make_offspring(population, ranks, crowding, objectives, rng)
-        combined = np.concatenate((population, offspring))
-        combined_values = np.concatenate((values, objectives.evaluate(offspring)))
-        population, values, ranks, crowding = select_survivors(combined, combined_values)
-        history.append(history_row(generation, values, baseline_undelivered))
+        population[index] = creator.Individual(seed.tolist())
 
-    front = nondominated_fronts(values)[0]
-    # Remove identical chromosomes from the exported final front.
-    _, unique = np.unique(population[front], axis=0, return_index=True)
-    front = front[np.sort(unique)]
-    if not objectives.feasible(population[front]).all():
-        raise RuntimeError("An infeasible chromosome survived NSGA-II.")
-    return population[front], values[front], history
+    repair_and_evaluate(toolbox, population)
+    # The first NSGA-II selection assigns crowding distances for the tournament.
+    population = toolbox.select(population, POPULATION_SIZE)
+    history = []
+    for generation in range(GENERATIONS + 1):
+        if generation:
+            parents = toolbox.parents(population, POPULATION_SIZE)
+            # Every offspring gets a mutation trial with 1/n probability per gene.
+            offspring = algorithms.varAnd(
+                parents, toolbox, cxpb=CROSSOVER_PROBABILITY, mutpb=1.0
+            )
+            repair_and_evaluate(toolbox, offspring)
+            population = toolbox.select(population + offspring, POPULATION_SIZE)
+
+        front = tools.sortLogNondominated(population, len(population), first_front_only=True)
+        values = np.array([individual.fitness.values for individual in front])
+        history.append(history_row(generation, population, values, baseline_undelivered))
+
+    # Preserve front order and export only the first copy of each chromosome.
+    chromosomes = np.asarray(front, dtype=np.int16)
+    _, indices = np.unique(chromosomes, axis=0, return_index=True)
+    unique = np.sort(indices)
+    if not objectives.feasible(chromosomes[unique]).all():
+        raise RuntimeError("An infeasible chromosome survived DEAP NSGA-II.")
+    return chromosomes[unique], values[unique], history

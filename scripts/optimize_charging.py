@@ -1,4 +1,4 @@
-"""Stage 6: compare fixed greedy controls and NSGA-II under common uncertainty."""
+"""Stage 6: compare fixed greedy controls and DEAP NSGA-II under common uncertainty."""
 
 import argparse
 import json
@@ -12,7 +12,7 @@ from charging_simulation import TIMEZONE, ChargingInterval, make_slots, simulate
 from departure_scenarios import SCENARIO_COUNT, load_fixed_schedules, load_scenarios
 from ml_greedy import DRIVER_METHOD, ML_METHOD, load_test_predictions
 from nsga2 import (
-    OBJECTIVE_TOLERANCE, RANDOM_SEED, ScenarioObjectives, choose_compromise,
+    OBJECTIVE_TOLERANCE, ScenarioObjectives, choose_compromise,
     optimize, scenario_greedy,
 )
 
@@ -25,8 +25,14 @@ DEFAULT_SCHEDULES = DATA / "ml_greedy/charging_schedules.csv"
 DEFAULT_SCENARIOS = DATA / "departure_scenarios/departure_scenarios.csv"
 DEFAULT_OUTPUT = DATA / "nsga2"
 SCENARIO_GREEDY = "ml_scenario_aware_greedy"
-NSGA_METHOD = "ml_nsga_ii"
-METHODS = [DRIVER_METHOD, ML_METHOD, SCENARIO_GREEDY, NSGA_METHOD]
+NSGA_METHOD = "ml_deap_nsga_ii"
+METHOD_LABELS = {
+    DRIVER_METHOD: "Traditional Greedy",
+    ML_METHOD: "ML + Greedy",
+    SCENARIO_GREEDY: "ML + Scenario-aware Greedy",
+    NSGA_METHOD: "ML + DEAP NSGA-II",
+}
+METHODS = list(METHOD_LABELS)
 
 
 def read_driver_schedules(schedule_path):
@@ -183,7 +189,7 @@ def optimize_day(date, eligible, driver_frame, saved_predictions, matrix, smoke)
         seeds.append(baseline_genes)
     # Reset the documented seed for each independent daily optimization.
     front_genes, front_values, history = optimize(
-        objectives, seeds, baseline_unmet, np.random.default_rng(RANDOM_SEED)
+        objectives, seeds, baseline_unmet
     )
     chosen, scores = choose_compromise(front_values, baseline_unmet)
     if chosen is None:

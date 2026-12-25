@@ -299,133 +299,121 @@ The generated outputs are stored in `data/processed/departure_scenarios/`.
 
 All scenario draws, non-negative durations, daily objectives, and recorded-outcome comparisons were independently verified. The model, prediction files, validation residuals and Stage 4 schedules were preserved.
 
-## Stage 6 — NSGA-II charging optimization under uncertainty
+## Stage 6 — EV charging optimization with DEAP NSGA-II
 
-The implementation uses the existing 37 held-out dates, 588 vehicle sessions and 50 persisted departure scenarios per date. The original Stage 4 schedules supply the driver-stated and ML-predicted greedy controls.
+The optimizer compares four methods on the same 37 test dates and 588 sessions. Each method uses the same 50 saved departure scenarios per day. The code reads the planning-time ML forecasts, controls and departure draws from Stages 3–5. Schedule selection finishes for all dates before the recorded departure column is loaded for final evaluation.
 
-### Reproduce the evaluation
+### Reproduce the experiment
 
-After completing Stages 1–5, run the single-day smoke test and then the full evaluation.
+Use Python 3.14.5 and the saved coursework files in `data/processed/`. From the repository root, install the pinned dependencies. The evaluation loads the saved predictions and departures. The terminal also checks the saved predictions against the fitted model.
 
 ```bash
-python scripts/optimize_charging.py --date 2020-01-21
+python3 -m venv .venv  # first setup only
+source .venv/bin/activate
+python -m pip install -r requirements-terminal.txt
+python -m pip check
+python scripts/optimize_charging.py --date 2020-01-21 --output-dir data/processed/nsga2_deap_smoke
 python scripts/optimize_charging.py
+python scripts/analyze_results.py
 ```
 
-`scripts/nsga2.py` implements integer NSGA-II and the vectorized scenario objectives using NumPy. `scripts/optimize_charging.py` loads the common scenarios, schedules the four methods and replays each selected schedule with the original charging simulator.
+For a demo with the verified results already available, skip these experiment runs and follow the terminal walkthrough below. The local archives `data/processed/nsga2_numpy_original/` and `data/processed/results_analysis_numpy_original/` preserve the earlier NumPy optimizer and analysis outputs. The current results use the method key `ml_deap_nsga_ii`. Generated data and the archives are excluded from Git.
 
-### Chromosome, capacity and objectives
+### Integer representation and physical model
 
-Each gene refers to a vehicle in ascending session-ID order for its daily instance. Gene 0 denotes no allocation; genes 1–16 represent the half-hour charging start times from 10:00 through 17:30. A scheduled block charges at 6 kW for the requested duration, capped at 18:00, with a partial final slot when required. Charging stops at the simulated departure in each scenario. The planned schedule respects the combined 60 kW capacity, so the realized power also respects the limit.
+Each vehicle has one gene, in ascending session-ID order. Start values 1–16 represent 10:00 through 17:30 in half-hour steps. Gene 0 leaves the vehicle unscheduled. Scheduled duration is requested energy divided by 6 kW, capped at 18:00. A partial final slot is allowed. The station can operate at most ten 6 kW chargers simultaneously. Each fixed block stops when the simulated vehicle leaves. The tariff is USD 0.10/kWh from 12:00 to 15:00 and USD 0.30/kWh otherwise in the planning window.
 
-Of the original ML-greedy charging blocks, 517 of 588 can be represented exactly by this chromosome. Only six entire daily schedules are representable, and their exact chromosomes are used as initial population seeds. Previous greedy blocks shortened by a stated or predicted departure deadline or by capacity cannot be represented by the full-duration start-gene scheme.
+The ML + Scenario-aware Greedy control orders vehicles by predicted departure, breaking ties by session ID. It chooses the capacity-feasible start with greatest expected energy, then lowest expected cost, then earliest start. It seeds every daily population. The saved ML + Greedy plan is also seeded when every block can be encoded exactly and respects capacity. A start-only gene cannot directly reproduce a greedy block truncated early by a deadline or capacity. Across the test set, 517 of 588 blocks and 6 full daily schedules qualified.
 
-For the scenario-aware greedy control, vehicles are ordered by their ML-predicted departures, with ties broken by session ID. Each vehicle receives a feasible start that maximizes expected delivered energy across the 50 scenarios, with expected cost and earlier starts breaking ties. It uses the same full-duration chromosome and capacity rules as NSGA-II and seeds every daily population.
+### How the DEAP optimizer works
 
-NSGA-II minimizes expected electricity cost, expected instantaneous daily peak and expected undelivered energy, using the following fixed configuration.
+The optimizer in [scripts/nsga2.py](scripts/nsga2.py) uses DEAP 1.4.4. Each independent day starts with 100 individuals and runs for 100 generations. Python's random generator drives the DEAP operators and NumPy's generator drives the original repair routine. Both are initialized with seed 42 per day.
 
-| Parameter | Value |
+| Operation | Implementation | Coursework interpretation |
+| --- | --- | --- |
+| Fitness definition | `creator.create("FitnessMin", base.Fitness, weights=(-1.0, -1.0, -1.0))` | Minimize all three objectives. |
+| Integer chromosome and population | `creator.Individual`, `base.Toolbox`, `tools.initRepeat`, `random.randint` | Create one list per vehicle batch with one integer per EV in 0–16. Insert the feasible greedy seeds. |
+| Capacity repair | `ScenarioObjectives.repair` in `repair_and_evaluate` | Visit vehicles in shuffled order. Move a conflicting start to the closest feasible start or use 0 when necessary. |
+| Fitness evaluation and assignment | `toolbox.evaluate` calls `ScenarioObjectives.evaluate`. Each DEAP individual receives its own `fitness.values`. | NumPy batches the tariff, simultaneous power and energy calculations over all 50 departures per vehicle. The vector is expected cost in USD, mean scenario peak in kW and expected unmet energy in kWh. |
+| Parent selection | `tools.selTournamentDCD` | Compare dominance, then crowding distance, then break ties randomly. |
+| Variation | `algorithms.varAnd`, `tools.cxUniform` and `tools.mutUniformInt` | Each pair crosses with probability 0.90 and each gene has a 0.50 swap probability during crossover. Every child receives a mutation trial with probability 1/n per gene for n vehicles. A uniform integer redraw can repeat the original value. |
+| NSGA-II survival | `tools.selNSGA2` | Rank the combined 100 parents and 100 children using DEAP's nondominated sorting and crowding distance. Keep 100 survivors. The first call sets crowding distances before tournament selection. |
+| Front reporting | `tools.sortLogNondominated` | Extract the first front each generation and remove duplicate chromosomes for final export. |
+
+Min-max normalization and equal weights are applied across the entire final front. The resulting scores are filtered by the ML + Greedy daily fulfillment requirement (expected undelivered energy at or below the daily ML baseline, allowing 1e-7 kWh for numerical precision). The lowest eligible score wins. Ties favor lower unmet energy, lower cost, lower peak, then original front order. If none qualifies, the original ML-greedy schedule is retained. The DEAP experiment met the requirement on all 37 dates without retaining any baseline schedule.
+
+### Four-method comparison
+
+The totals cover 37 dates and 588 sessions. Cost and undelivered energy are summed over dates. Daily peak power is measured instantaneously, then averaged over the 50 scenarios for each date in the expected evaluation. The recorded evaluation uses one observed outcome per date.
+
+#### Expected scenario performance
+
+| Metric | Traditional Greedy | ML + Greedy | ML + Scenario-aware Greedy | ML + DEAP NSGA-II |
+| --- | ---: | ---: | ---: | ---: |
+| Total cost (USD) | 1,533.49 | 1,426.05 | 2,014.05 | 1,686.82 |
+| Mean daily peak (kW) | 56.27 | 55.38 | 58.63 | 44.34 |
+| Maximum peak (kW) | 60.00 | 60.00 | 60.00 | 60.00 |
+| Total undelivered energy (kWh) | 3,182.05 | 3,074.36 | 1,691.22 | 2,875.61 |
+| Energy fulfillment (%) | 71.72 | 72.67 | 84.97 | 74.44 |
+| Fully charged vehicles | 309.80 | 358.98 | 452.70 | 352.80 |
+| Constraint violations | 0 | 0 | 0 | 0 |
+
+#### Recorded departure performance
+
+| Metric | Traditional Greedy | ML + Greedy | ML + Scenario-aware Greedy | ML + DEAP NSGA-II |
+| --- | ---: | ---: | ---: | ---: |
+| Total cost (USD) | 1,563.81 | 1,455.70 | 2,052.22 | 1,750.40 |
+| Mean daily peak (kW) | 56.76 | 56.76 | 59.68 | 44.76 |
+| Maximum peak (kW) | 60.00 | 60.00 | 60.00 | 60.00 |
+| Total undelivered energy (kWh) | 2,960.03 | 2,835.56 | 1,506.23 | 2,597.08 |
+| Energy fulfillment (%) | 73.69 | 74.80 | 86.61 | 76.92 |
+| Fully charged vehicles | 346 | 380 | 479 | 371 |
+| Constraint violations | 0 | 0 | 0 | 0 |
+
+### Migration from the archived NumPy experiment
+
+The controls, scenarios, physical model and selection rule were fixed. DEAP uses different random draws, mating tournaments, mutation resets and crowding-based survival. These differences can change the Pareto population and the chosen compromise at the same seed. The historical results are reported separately from the four current methods.
+
+| Evaluation | Optimizer | Total cost (USD) | Mean daily peak (kW) | Maximum peak (kW) | Undelivered (kWh) | Fulfillment |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Expected | Original NumPy | 1,672.09 | 45.30 | 54.00 | 2,842.94 | 74.73% |
+| Expected | DEAP | 1,686.82 | 44.34 | 60.00 | 2,875.61 | 74.44% |
+| Recorded | Original NumPy | 1,740.98 | 45.89 | 54.00 | 2,589.76 | 76.98% |
+| Recorded | DEAP | 1,750.40 | 44.76 | 60.00 | 2,597.08 | 76.92% |
+
+DEAP lowered the mean daily peak in both evaluations. Total cost, the maximum observed peak and undelivered energy increased relative to the archived optimizer. The comparison uses one random seed, so the differences describe this run and cannot establish a general advantage for either implementation.
+
+### Verification and files
+
+The January 21 smoke test ran before the full 37-day experiment. Runtime tracing verified DEAP's initialization, tournament, crossover, mutation, variation and survival calls. The first-day run matched its repeat in the full evaluation. All three objectives for each selected DEAP plan were replayed using the shared simulator across 50 saved departures. All four methods had zero violations in 7,400 scenario and 148 recorded daily evaluations.
+
+The full experiment exports 3,647 unique daily Pareto chromosomes across 37 fronts in `data/processed/nsga2/`. The nine CSV files are:
+
+- `charging_schedules.csv` — 2,352 vehicle and method allocations with expected and recorded outcomes.
+- `daily_results.csv`, `scenario_daily_results.csv`, and `comparison.csv` — daily, per-scenario and aggregate measures.
+- `pareto_fronts.csv` and `chromosome_order.csv` — nondominated chromosomes and the session corresponding to each gene.
+- `convergence_history.csv` — generation 0 through 100 on each date.
+- `selection_details.csv` — exact seed eligibility, threshold, Pareto ID and retention checks.
+- `constraint_verification.csv` — planned and realized feasibility across scenarios and recorded departures.
+
+## Stage 7 — Analysis and coursework figures
+
+Run `python scripts/analyze_results.py` to check daily results against the aggregate tables and regenerate the report in `data/processed/results_analysis/`. The analyzer reads the saved CSVs and writes the comparison tables, paired differences, and `summary.md`. Each plot is available as a 300 DPI PNG and a vector PDF.
+
+When the archived NumPy comparison is present, `optimizer_migration.csv` also reports the original values, new values and signed differences. A positive difference means DEAP produced a larger value in the reported unit.
+
+| Figure | File stem |
 | --- | --- |
-| Population size | 100 |
-| Generations | 100 |
-| Random seed | 42, reset for each independent date |
-| Selection | Binary tournament, nondomination rank and crowding distance |
-| Crossover | Uniform integer crossover, probability 0.90 per pair |
-| Mutation | Random integer reset, probability 1/number of vehicles per gene |
-| Capacity repair | Move a conflicting start to the nearest feasible slot or set it to 0 |
+| Expected performance under uncertainty | `expected_performance` |
+| Performance using recorded departures | `recorded_performance` |
+| January 21 Pareto front and selected schedule | `pareto_2020-01-21` |
+| January 21 convergence, independent minima and qualified compromise | `convergence_2020-01-21` |
 
-The evaluator precomputes each vehicle/start choice's expected energy and cost and scenario-specific slot occupancy. Its vectorized objective calculation reproduces the shared simulator, including partial charging and the tariff intersections.
+The comparison figures focus on the three primary coursework methods. The analysis tables retain the scenario-aware control. Each plot shows total cost, mean daily peak and total undelivered energy for the same cohort.
 
-### Daily schedule selection
+## Stage 8 — Rich terminal coursework demonstration
 
-The three expected objectives are min-max normalized across the final nondominated front. Among Pareto solutions whose expected undelivered energy is at most the original ML-greedy baseline, the solution with the smallest equally weighted mean normalized score is selected. Ties favor lower unmet energy, cost, peak and solution index, in that order. A date with no eligible Pareto solution retains its original ML-greedy schedule.
-
-All 37 selected schedules met the expected fulfillment requirement, and zero baseline schedules were retained. Recorded test departures are loaded only after every daily optimization and schedule selection is finished.
-
-### Expected scenario performance
-
-| Metric | Driver-stated + Greedy | ML + Greedy | ML + Scenario-aware Greedy | ML + NSGA-II |
-| --- | ---: | ---: | ---: | ---: |
-| Total electricity cost (USD) | 1,533.49 | 1,426.05 | 2,014.05 | 1,672.09 |
-| Mean daily peak power (kW) | 56.27 | 55.38 | 58.63 | 45.30 |
-| Maximum observed peak (kW) | 60.00 | 60.00 | 60.00 | 54.00 |
-| Undelivered energy (kWh) | 3,182.05 | 3,074.36 | 1,691.22 | 2,842.94 |
-| Energy fulfillment | 71.72% | 72.67% | 84.97% | 74.73% |
-| Expected fully charged vehicles | 309.80 | 358.98 | 452.70 | 356.94 |
-| Constraint violations | 0 | 0 | 0 | 0 |
-
-Expected totals sum the daily scenario means. Mean daily peak is the mean of the 1,850 daily scenario peaks for each method.
-
-### Recorded departure performance
-
-| Metric | Driver-stated + Greedy | ML + Greedy | ML + Scenario-aware Greedy | ML + NSGA-II |
-| --- | ---: | ---: | ---: | ---: |
-| Total electricity cost (USD) | 1,563.81 | 1,455.70 | 2,052.22 | 1,740.98 |
-| Mean daily peak power (kW) | 56.76 | 56.76 | 59.68 | 45.89 |
-| Maximum peak (kW) | 60.00 | 60.00 | 60.00 | 54.00 |
-| Undelivered energy (kWh) | 2,960.03 | 2,835.56 | 1,506.23 | 2,589.76 |
-| Energy fulfillment | 73.69% | 74.80% | 86.61% | 76.98% |
-| Fully charged vehicles | 346 | 380 | 479 | 370 |
-| Constraint violations | 0 | 0 | 0 | 0 |
-
-Compared with ML-greedy, the NSGA-II compromise reduced expected mean daily peak power by 18.21% and expected unmet energy by 7.53%, with a 17.25% increase in expected cost. Compared with scenario-aware greedy, it reduced expected cost by 16.98% and peak power by 22.73%, with higher expected unmet energy.
-
-### Generated files
-
-The full results are saved locally under `data/processed/nsga2/`.
-
-- `charging_schedules.csv` — 2,352 vehicle-method schedules, expected outcomes and recorded charging outcomes.
-- `daily_results.csv` — 148 daily comparisons of expected and recorded objectives.
-- `scenario_daily_results.csv` — 7,400 daily scenario evaluations across four methods.
-- `comparison.csv` — aggregate expected and recorded results for all four methods.
-- `pareto_fronts.csv` — 3,654 nondominated chromosomes with their objective values, normalized scores and selection flags.
-- `chromosome_order.csv` — session mapping for the genes of each daily chromosome.
-- `convergence_history.csv` — initial population and 100 generations for every date (3,737 records).
-- `selection_details.csv` — baseline representability, seeding, fulfillment checks and fallback decisions.
-- `constraint_verification.csv` — planned and realized constraint checks for scenarios and recorded departures.
-
-The January 21 smoke test was verified before the full evaluation. All Pareto objective vectors and selected-schedule outcomes were independently recomputed. The original Stage 4 recorded results and Stage 5 ML-greedy scenario results were reproduced, and checksums confirmed that previous experimental artifacts were preserved.
-
-## Stage 8 — Local FastAPI coursework demo
-
-The API reads the saved Stage 3 predictions, Stage 4 greedy schedules, Stage 5 scenarios, and Stage 6–7 comparison files from `data/processed/`. For a live request, it runs the existing daily NSGA-II optimizer with the same fitness function, seed, and selection rule, then replays the selected schedule on the 50 saved scenarios. Recorded-departure metrics are available through the saved comparison endpoint. The live endpoint uses planning data and simulated departures.
-
-### Start the demo
-
-From the repository root, activate your coursework virtual environment and install the API dependencies. The demo was verified on Python 3.14.5.
-
-```bash
-python -m pip install -r requirements-api.txt
-python -m uvicorn --app-dir scripts demo_api:app --host 127.0.0.1 --port 8000
-```
-
-Open [Swagger UI](http://127.0.0.1:8000/docs). The OpenAPI schema is available at [`/openapi.json`](http://127.0.0.1:8000/openapi.json).
-
-### Walkthrough for January 21, 2020
-
-1. Expand **GET /dates**, select **Try it out**, and execute. January 21 is one of 37 test dates and has 16 eligible vehicles.
-2. Expand **POST /optimize**, select **Try it out**, and execute this request.
-
-   ```json
-   {"date": "2020-01-21"}
-   ```
-
-   The live run selects Pareto schedule **#82**. The response's `expected` block reports **USD 48.62**, **44.76 kW** expected peak, **65.04 kWh** undelivered, and **78.80%** fulfillment. `constraints` reports zero violations across the 50 scenarios and a maximum realized peak of 48 kW.
-3. In the `schedule` array, find station `2-39-123-23`. Its planned block runs **11:30–14:50** Los Angeles time, with **20.00 kWh** planned and **18.21 kWh** expected to be delivered. The array includes every eligible session. A session with no planned block has null start and end times.
-4. Expand **GET /results**, enter `2020-01-21` in the optional `date` field, and execute. Use `expected_scenarios` to compare with the live run. `recorded_departures` shows the separate saved outcomes using actual departures. Leave `date` blank for the aggregate comparison across all 37 dates.
-
-| January 21 expected scenarios | Cost (USD) | Peak (kW) | Undelivered (kWh) |
-| --- | ---: | ---: | ---: |
-| Driver-stated + Greedy | 42.74 | 57.96 | 82.88 |
-| ML + Greedy | 42.52 | 55.20 | 67.43 |
-| ML + Scenario-aware Greedy | 57.85 | 58.92 | 25.96 |
-| ML + NSGA-II | 48.62 | 44.76 | 65.04 |
-
-A request for `2020-01-20` returns HTTP 404 because it is outside the held-out scheduling instances.
-
-### VS Code terminal walkthrough
-
-Run these commands from the repository root using the local experiment files. The terminal uses the FastAPI demo's data loader and the existing scheduling modules directly. It works independently of the running API server.
+Run the following commands from the repository root, with the experiment files present. A 108-column or wider VS Code terminal shows the entire timetable in one panel.
 
 ```bash
 source .venv/bin/activate
@@ -433,8 +421,16 @@ python -m pip install -r requirements-terminal.txt
 python scripts/terminal_demo.py
 ```
 
-For subsequent presentations, activate the environment and run `python scripts/terminal_demo.py`. Select a date or its menu number, or press **Enter** for January 21, 2020. Press **Enter** between the seven sections. **Ctrl+C** closes the walkthrough.
+Press **Enter** for January 21, 2020, or type another listed date or menu number. Press **Enter** between sections and **Ctrl+C** to exit.
 
-- **Saved comparisons** show Traditional Greedy, ML + Greedy and ML + NSGA-II for the selected day and for all 37 test dates. Green highlights the minimum of each objective. The scenario-aware greedy control remains in the full experiment and API.
-- **Live optimization** checks the saved ML predictions against the fitted Random Forest, runs NSGA-II, and verifies the resulting plan against Stage 6. EV labels follow the original gene order even when the schedule is sorted by charging start. Gene 0 means unscheduled.
-- **Charging matrix** shows all 16 half-hour slots in one panel at 108 columns or wider. Narrower windows show two consecutive panels. Full and partial green blocks indicate planned charging. Each slot reports its average and instantaneous peak power. An early departure can reduce realized power, so the planned peak can exceed the expected peak.
+The default date has 16 EVs. The live DEAP run selected Pareto schedule **#91** from 99 final alternatives. It produced USD 53.21 expected cost, 46.44 kW expected peak, 47.33 kWh expected undelivered energy and 84.58% expected fulfillment, with zero constraint violations.
+
+1. **Scheduling instance** shows the morning roster, tariffs, power limits and uncertainty sample size.
+2. **Vehicle inputs** checks the fitted Random Forest against the saved predictions. All local times use Los Angeles time.
+3. **Daily comparison** shows saved expected and recorded objectives for Traditional Greedy, ML + Greedy and ML + DEAP NSGA-II.
+4. **Live timetable** runs the same DEAP optimizer and scenario simulator and checks the chosen allocation against the saved DEAP experiment.
+5. **Charging matrix** shows full and partial charging, average and instantaneous peak station power, and the 60 kW limit.
+6. **Optimization summary** shows the chromosome, population, generation count, Pareto selection, constraints and objective changes relative to ML + Greedy.
+7. **Overall results** presents the saved three-method comparisons across 37 dates and 588 sessions.
+
+EV numbers follow chromosome order throughout the walkthrough. The timetable is sorted by start time, and a zero gene identifies an unscheduled vehicle. Recorded outcomes appear in the comparison tables after the original experiment's schedule selection.
