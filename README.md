@@ -422,3 +422,19 @@ Open [Swagger UI](http://127.0.0.1:8000/docs). The OpenAPI schema is available a
 | ML + NSGA-II | 48.62 | 44.76 | 65.04 |
 
 A request for `2020-01-20` returns HTTP 404 because it is outside the held-out scheduling instances.
+
+### VS Code terminal walkthrough
+
+Run these commands from the repository root using the local experiment files. The terminal uses the FastAPI demo's data loader and the existing scheduling modules directly. It works independently of the running API server.
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements-terminal.txt
+python scripts/terminal_demo.py
+```
+
+For subsequent presentations, activate the environment and run `python scripts/terminal_demo.py`. Select a date or its menu number, or press **Enter** for January 21, 2020. Press **Enter** between the seven sections. **Ctrl+C** closes the walkthrough.
+
+- **Saved comparisons** show Traditional Greedy, ML + Greedy and ML + NSGA-II for the selected day and for all 37 test dates. Green highlights the minimum of each objective. The scenario-aware greedy control remains in the full experiment and API.
+- **Live optimization** checks the saved ML predictions against the fitted Random Forest, runs NSGA-II, and verifies the resulting plan against Stage 6. EV labels follow the original gene order even when the schedule is sorted by charging start. Gene 0 means unscheduled.
+- **Charging matrix** shows all 16 half-hour slots in one panel at 108 columns or wider. Narrower windows show two consecutive panels. Full and partial green blocks indicate planned charging. Each slot reports its average and instantaneous peak power. An early departure can reduce realized power, so the planned peak can exceed the expected peak.

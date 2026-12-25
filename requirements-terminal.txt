@@ -1,0 +1,2 @@
+-r requirements-api.txt
+rich==15.0.0
