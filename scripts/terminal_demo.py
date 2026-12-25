@@ -1,5 +1,6 @@
 """Interactive Rich presentation of the saved experiments and a live DEAP NSGA-II run."""
 
+import argparse
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from io import StringIO
@@ -7,7 +8,6 @@ from itertools import groupby
 import json
 import sys
 
-import joblib
 import numpy as np
 import pandas as pd
 from rich import box
@@ -19,16 +19,16 @@ from charging_simulation import (
     CHARGER_POWER_KW, MAX_POWER_KW, SLOT_MINUTES, TIMEZONE, ChargingInterval, TimeSlot,
     charging_duration, interval_energy, make_slots, summarize_slot,
 )
-from demo_data import DemoData, SAVED_RESULTS, load_demo_data
-from ml_greedy import DRIVER_METHOD, ML_METHOD, verify_model_predictions
+from demo_data import DemoData, EXPERIMENTS, load_demo_data
+from ml_greedy import DRIVER_METHOD, ML_METHOD
 from nsga2 import GENERATIONS, MAX_ACTIVE, OBJECTIVE_TOLERANCE, POPULATION_SIZE, RANDOM_SEED
 from optimize_charging import (
-    DEFAULT_INPUT, DEFAULT_PREDICTION_DIR, METHOD_LABELS, NSGA_METHOD, optimize_day, scenario_matrix,
+    SCENARIO_GREEDY, METHOD_LABELS, NSGA_METHOD, optimize_day, scenario_matrix,
 )
 
 
 DEFAULT_DATE = "2020-01-21"
-METHODS = {key: METHOD_LABELS[key] for key in (DRIVER_METHOD, ML_METHOD, NSGA_METHOD)}
+PRIMARY_METHODS = [DRIVER_METHOD, ML_METHOD, NSGA_METHOD]
 OBJECTIVES = [
     ("Electricity cost (USD)", "electricity_cost_usd"),
     ("Peak power (kW)", "peak_power_kw"),
@@ -106,7 +106,7 @@ def choose_date(console, counts):
 def prepare_vehicles(data, date):
     """Use the original chromosome order as the EV numbering in every section."""
     vehicles = data.ml_schedules.loc[data.ml_schedules["date"] == date].copy()
-    order = pd.read_csv(SAVED_RESULTS / "chromosome_order.csv", dtype={"session_id": str})
+    order = pd.read_csv(data.experiment.results / "chromosome_order.csv", dtype={"session_id": str})
     order = order.loc[order["date"] == date].sort_values("gene_index")
     if order["session_id"].tolist() != sorted(vehicles["session_id"]):
         raise ValueError("The saved gene order differs from the optimizer's vehicle order.")
@@ -115,11 +115,6 @@ def prepare_vehicles(data, date):
     forecasts = data.predictions.loc[vehicles["session_id"]]
     vehicles["predicted_departure_time"] = forecasts["predicted_departure_time"].to_numpy()
     planning_time = forecasts["planning_time"].iloc[0]
-    user_ids = pd.read_csv(
-        DEFAULT_INPUT, usecols=["session_id", "user_id"], dtype=str,
-    ).set_index("session_id")["user_id"]
-    model = joblib.load(DEFAULT_PREDICTION_DIR / "random_forest_model.joblib")
-    verify_model_predictions(model, planning_time, vehicles, forecasts, user_ids)
     return vehicles, forecasts, make_slots(planning_time)
 
 
@@ -155,9 +150,9 @@ def show_instance(console, date, vehicles, slots, scenario_count):
     console.print(f"[dim]All times use {TIMEZONE}.  +1d means the following day.[/dim]")
 
 
-def show_inputs(console, vehicles, planning_time):
+def show_inputs(console, vehicles, planning_time, data):
     section(console, 2, "Input vehicle information")
-    grid = table(console, "Planning inputs  ·  Verified Random Forest predictions", [
+    grid = table(console, "Selected day  ·  Verified Random Forest predictions", [
         ("EV", "left"), ("Station ID", "left"), ("Arrival", "center"),
         ("Request\nkWh", "right"), ("Stated\ndeparture", "center"),
         ("ML-predicted\ndeparture", "center"), ("Required\nminutes", "right"),
@@ -171,15 +166,39 @@ def show_inputs(console, vehicles, planning_time):
             clock_time(row.predicted_departure_time, planning_time), f"{minutes:.2f}",
         )
     console.print(grid)
+    console.print()
+    console.print("[bold blue]SAVED[/]  ·  Departure prediction performance — All 588 test sessions")
+    performance = table(console, None, [
+        ("Estimate", "left"), ("MAE (min)", "right"), ("Within 60 min", "right"),
+    ], compact_width=55)
+    for method, row in data.performance.iterrows():
+        label = {
+            "driver_stated": "Driver-stated departure",
+            "driver_median": "Driver-specific median",
+        }.get(method, f"{data.experiment.label} Random Forest")
+        performance.add_row(label, f"{row.mae_min:.2f}", f"{row.within_60_pct:.2f}%")
+    console.print(performance)
+    console.print("MAE is the mean absolute departure error in minutes.\n"
+                  "Energy fulfillment is the percentage of requested kWh delivered.")
 
 
-def comparison_table(console, title, frame, evaluation, overall=False):
-    """Present only the three coursework methods, retaining all saved control data."""
-    rows = frame.set_index("method").loc[list(METHODS)]
+def comparison_table(console, title, frame, evaluation, overall=False, show_control=False):
+    methods = PRIMARY_METHODS.copy()
+    if show_control:
+        methods.insert(2, SCENARIO_GREEDY)
+    rows = frame.set_index("method").loc[methods]
+    labels = [METHOD_LABELS[method] for method in methods]
+    if console.width < (115 if show_control else 78):
+        labels = [
+            label.replace("Traditional ", "Traditional\n")
+            .replace("ML + ", "ML +\n")
+            .replace("Scenario-aware ", "Scenario-aware\n")
+            for label in labels
+        ]
     grid = table(
         console, title,
-        [("Metric", "left"), *[(label, "right") for label in METHODS.values()]],
-        compact_width=83,
+        [("Metric", "left"), *[(label, "right") for label in labels]],
+        compact_width=115 if show_control else 83,
     )
     for label, metric in OBJECTIVES:
         if overall:
@@ -216,7 +235,7 @@ def comparison_table(console, title, frame, evaluation, overall=False):
     console.print(grid)
 
 
-def show_results(console, data, date=None):
+def show_results(console, data, date=None, show_control=False):
     if date:
         section(console, 3, "Daily method comparison")
         console.print(f"[bold blue]SAVED[/]  ·  {date}  ·  {data.vehicle_counts[date]} EVs")
@@ -233,7 +252,8 @@ def show_results(console, data, date=None):
         ("recorded", "Recorded departures"),
     ]:
         subset = frame if date else frame.loc[frame["evaluation"] == evaluation]
-        comparison_table(console, title, subset, evaluation, overall=date is None)
+        comparison_table(console, f"{title}  ·  {data.experiment.label}", subset, evaluation,
+                         overall=date is None, show_control=show_control)
     console.print("[green]Green[/] marks the lowest cost, peak and undelivered energy, including ties.")
     console.print("[dim]Expected fully charged counts are averages across departure scenarios.[/dim]")
 
@@ -279,7 +299,7 @@ def verify_live(data, date, live):
         raise ValueError("The live constraint checks disagree with the saved experiment.")
 
     saved_rows = pd.read_csv(
-        SAVED_RESULTS / "charging_schedules.csv",
+        data.experiment.results / "charging_schedules.csv",
         usecols=["date", "method", "session_id", "station_id", "scheduled_start", "scheduled_end",
                  "planned_energy_kwh", "expected_delivered_energy_kwh", "expected_undelivered_energy_kwh",
                  "start_slot_gene"],
@@ -297,7 +317,9 @@ def verify_live(data, date, live):
         np.testing.assert_allclose(live.vehicles[field], saved_rows[field], rtol=0, atol=1e-7)
     if live.chromosome is not None and live.chromosome != saved_rows["start_slot_gene"].tolist():
         raise ValueError("The live chromosome differs from the saved vehicle allocations.")
-    details = pd.read_csv(SAVED_RESULTS / "selection_details.csv").set_index("date").loc[date]
+    details = data.selections.loc[date]
+    if live.chromosome != json.loads(details["chromosome"]):
+        raise ValueError("The live chromosome differs from the selected Pareto solution.")
     if (
         (live.chromosome is not None and details["selected_pareto_id"] != live.selection["selected_pareto_id"])
         or details["baseline_retained"] != live.selection["baseline_retained"]
@@ -415,22 +437,31 @@ def show_ga_summary(console, live, saved_day):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=EXPERIMENTS, default="v4", help="Saved experiment (default: v4)")
+    parser.add_argument("--show-control", action="store_true", help="Include ML + Scenario-aware Greedy")
+    args = parser.parse_args()
     console = Console(highlight=False)
-    data = load_demo_data()
+    data = load_demo_data(args.version)
+    console.print(f"[bold cyan]{data.experiment.label} Random Forest[/]  ·  DEAP NSGA-II")
     date = choose_date(console, data.vehicle_counts)
     vehicles, forecasts, slots = prepare_vehicles(data, date)
     show_instance(console, date, vehicles, slots, data.scenarios["scenario_id"].nunique())
-    show_inputs(console, vehicles, slots[0].start)
-    show_results(console, data, date)
+    show_inputs(console, vehicles, slots[0].start, data)
+    show_results(console, data, date, show_control=args.show_control)
 
     section(console, 4, "DEAP NSGA-II charging timetable")
     console.print("[bold magenta]LIVE[/]  ·  Running DEAP NSGA-II and replaying the saved scenarios…")
     live = run_live(data, date, vehicles, forecasts)
-    console.print("[green]Schedule and expected outcomes verified against Stage 6.[/green]")
+    selected_id = data.selections.at[date, "selected_pareto_id"]
+    console.print(
+        f"[green]Verified {data.experiment.label} schedule #{int(selected_id)} "
+        "and objectives against saved results.[/green]"
+    )
     show_schedule(console, live)
     show_matrix(console, live)
     show_ga_summary(console, live, data.daily.loc[data.daily["date"] == date])
-    show_results(console, data)
+    show_results(console, data, show_control=args.show_control)
 
 
 if __name__ == "__main__":

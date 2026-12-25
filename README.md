@@ -2,6 +2,8 @@
 
 This Computational Intelligence coursework project investigates EV charging scheduling to minimize electricity cost, peak power demand, and undelivered charging energy.
 
+The [seven-section terminal demo](#stage-8--rich-terminal-coursework-demonstration) and analysis default to **Version 4**. With the saved files and dependencies installed, run `python scripts/terminal_demo.py`. Use `--version original` to replay the first Random Forest with DEAP. Stages 3–6 below document the original experiments, with the Version 4 changes described separately.
+
 ## Stage 1 — Dataset cleaning and preprocessing
 
 ### Dataset source
@@ -151,7 +153,7 @@ All baseline outputs are generated locally under `data/processed/baseline/`.
 - `charging_schedules.csv` contains every eligible session and its planned block, actual charging outcome, requested/delivered/undelivered energy, and cost. Blank charging timestamps indicate that a block was absent or no energy was delivered.
 - `example_timetable.csv` contains all 16 slots for 2019-03-04, with tariffs, planned and actual power and energy, costs, and the relevant session IDs.
 
-## Stage 3 — ML departure-time prediction
+## Stage 3 — Original ML departure-time prediction
 
 The prediction target is the number of minutes between the 10:00 local planning time and the actual departure. The script reconstructs the eligible cohort from Stage 1 and verifies that every date and session ID matches the revised Stage 2 baseline roster.
 
@@ -217,7 +219,29 @@ All artifacts are stored locally in `data/processed/departure_prediction/`.
 
 All split assignments, predictions, evaluation metrics, and residuals were independently verified.
 
-## Stage 4 — ML-integrated greedy charging scheduling
+### Separate Version 4 experiment
+
+Run from the repository root using the cleaned Stage 1 dataset, the saved Stage 3 split assignments, fitted model and predictions, and the Stage 4 greedy comparison. Use the same environment as the terminal demo.
+
+```bash
+python -m pip install -r requirements-terminal.txt
+python -B scripts/departure_prediction_v4.py
+```
+
+The default destination is `data/processed/departure_prediction_v4/`. Each run requires a new directory. For a repeat run, use `python -B scripts/departure_prediction_v4.py --output-dir data/processed/departure_prediction_v4_repeat`. The demo loads this model and the frozen history by default.
+
+Version 4 clones the original pipeline and sets the forest criterion to `absolute_error`. It keeps 200 trees, unlimited depth, a minimum of 10 samples per leaf, one worker and seed 42. Its extra inputs are the driver's median remaining minutes from 10 a.m., completed visit count and fraction of visits ending by noon.
+
+For each training date, only training visits completed strictly before 10 a.m. Los Angeles time contribute to history. A first visit gets a count of zero and the pooled median and noon fraction from those completed visits. All three values start at zero when no visits have finished. Validation and test both use the same frozen training history. Unseen drivers get zero visits, 436.36 minutes and a 6.99% noon rate. The driver-median baseline uses the same median fallback.
+
+The script checks the original date assignments and stops before loading test sessions unless validation MAE rounds to 94.13 minutes. It checks the original forest's predictions against Stage 3 and its greedy totals against Stage 4. All three greedy runs use identical charging rules and recorded departures for simulation.
+
+- `random_forest_model.joblib`, `driver_history.csv` and `fallback.csv` together support inference. Load driver IDs as strings to keep leading zeros. Pass the history table indexed by user ID and the fallback dictionary to `features` as a pair.
+- `predictions.csv` contains validation and test estimates for all five methods. `validation_residuals.csv` contains actual minus predicted minutes for Version 4 on validation only.
+- `evaluation_results.csv` reports error metrics and inclusive time windows by split. Returning and unseen status refer to training membership. Departures by noon include sessions ending exactly at noon.
+- `greedy_daily_results.csv` and `greedy_comparison.csv` contain daily outcomes and the 37-date comparison. Fulfillment divides total delivered energy by total requested energy.
+
+## Stage 4 — Original ML and Greedy scheduling
 
 Run the comparison after completing Stages 1–3.
 
@@ -258,7 +282,7 @@ Outputs are stored locally in `data/processed/ml_greedy/`.
 
 The driver-stated schedules and daily results were verified to match the original Stage 2 baseline on the held-out dates. All schedules, realized objectives, and capacity and deadline checks were independently verified for both methods.
 
-## Stage 5 — Departure scenario simulation under uncertainty
+## Stage 5 — Original departure scenarios
 
 Run the scenario simulation after completing Stages 1–4.
 
@@ -299,7 +323,7 @@ The generated outputs are stored in `data/processed/departure_scenarios/`.
 
 All scenario draws, non-negative durations, daily objectives, and recorded-outcome comparisons were independently verified. The model, prediction files, validation residuals and Stage 4 schedules were preserved.
 
-## Stage 6 — EV charging optimization with DEAP NSGA-II
+## Stage 6 — Original DEAP NSGA-II experiment
 
 The optimizer compares four methods on the same 37 test dates and 588 sessions. Each method uses the same 50 saved departure scenarios per day. The code reads the planning-time ML forecasts, controls and departure draws from Stages 3–5. Schedule selection finishes for all dates before the recorded departure column is loaded for final evaluation.
 
@@ -314,7 +338,7 @@ python -m pip install -r requirements-terminal.txt
 python -m pip check
 python scripts/optimize_charging.py --date 2020-01-21 --output-dir data/processed/nsga2_deap_smoke
 python scripts/optimize_charging.py
-python scripts/analyze_results.py
+python scripts/analyze_results.py --version original
 ```
 
 For a demo with the verified results already available, skip these experiment runs and follow the terminal walkthrough below. The local archives `data/processed/nsga2_numpy_original/` and `data/processed/results_analysis_numpy_original/` preserve the earlier NumPy optimizer and analysis outputs. The current results use the method key `ml_deap_nsga_ii`. Generated data and the archives are excluded from Git.
@@ -396,11 +420,38 @@ The full experiment exports 3,647 unique daily Pareto chromosomes across 37 fron
 - `selection_details.csv` — exact seed eligibility, threshold, Pareto ID and retention checks.
 - `constraint_verification.csv` — planned and realized feasibility across scenarios and recorded departures.
 
+### Version 4 scheduling results
+
+The Version 4 experiment uses the same 37 dates, 588 sessions and 50 scenarios per date. Each draw keeps the original validation session ID. Its Version 4 residual is added to the Version 4 prediction, with 387 of 29,400 durations clipped to zero. Expected results use each experiment's own departure distribution. Recorded results replay fixed schedules against the same observed departures.
+
+The demo reads the fitted pipeline and frozen history from `data/processed/departure_prediction_v4/`. Planning predictions, fixed controls and scenarios come from `data/processed/uncertainty_v4/`. The matching DEAP schedules, daily outcomes, fronts, selections, convergence history and comparison are in its `nsga2/` subdirectory. The original mode reads `departure_prediction/`, `ml_greedy/`, `departure_scenarios/` and `nsga2/` directly under `data/processed/`.
+
+The daily Version 4 ML + Greedy schedule sets the minimum expected fulfillment for the DEAP compromise. The start-slot encoding reproduced 493 of 588 greedy blocks and three entire dates. A Pareto solution qualified on all 37 days. The experiment used seed 42 throughout.
+
+| Version 4 evaluation | Method | Cost (USD) | Mean daily peak (kW) | Undelivered (kWh) | Fulfillment |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Expected | Traditional Greedy | 1,561.53 | 57.30 | 2,963.02 | 73.66% |
+| Expected | ML + Greedy | 1,467.60 | 57.07 | 2,782.22 | 75.27% |
+| Expected | ML + Scenario-aware Greedy | 2,045.36 | 58.96 | 1,469.98 | 86.93% |
+| Expected | ML + DEAP NSGA-II | 1,753.53 | 45.84 | 2,526.43 | 77.54% |
+| Recorded | Traditional Greedy | 1,563.81 | 56.76 | 2,960.03 | 73.69% |
+| Recorded | ML + Greedy | 1,492.47 | 56.76 | 2,688.20 | 76.11% |
+| Recorded | ML + Scenario-aware Greedy | 2,066.85 | 59.51 | 1,427.62 | 87.31% |
+| Recorded | ML + DEAP NSGA-II | 1,786.61 | 45.41 | 2,455.60 | 78.17% |
+
+Against Version 4 ML + Greedy, DEAP lowered the recorded mean daily peak by 11.35 kW and delivered 232.61 kWh more for an additional USD 294.14. The scenario-aware control delivered the most energy and had the highest cost and mean daily peak. All four methods had zero violations.
+
 ## Stage 7 — Analysis and coursework figures
 
-Run `python scripts/analyze_results.py` to check daily results against the aggregate tables and regenerate the report in `data/processed/results_analysis/`. The analyzer reads the saved CSVs and writes the comparison tables, paired differences, and `summary.md`. Each plot is available as a 300 DPI PNG and a vector PDF.
+Run these commands in the demo environment. The analyzer reads saved results and checks both the daily and aggregate objectives. It exports 300 DPI PNGs, vector PDFs, comparison tables, paired differences and a [Version 4 summary](data/processed/uncertainty_v4/results_analysis/summary.md).
 
-When the archived NumPy comparison is present, `optimizer_migration.csv` also reports the original values, new values and signed differences. A positive difference means DEAP produced a larger value in the reported unit.
+```bash
+python scripts/analyze_results.py
+python scripts/analyze_results.py --version original
+python scripts/analyze_results.py --version original --output-dir data/processed/original_analysis_copy
+```
+
+The first command builds the Version 4 report in `data/processed/uncertainty_v4/results_analysis/`. The second verifies the original results in read-only mode. The third writes a separate original report. The archived figures remain in `data/processed/results_analysis/`. The original optimizer migration table compares the earlier NumPy and DEAP implementations.
 
 | Figure | File stem |
 | --- | --- |
@@ -409,7 +460,7 @@ When the archived NumPy comparison is present, `optimizer_migration.csv` also re
 | January 21 Pareto front and selected schedule | `pareto_2020-01-21` |
 | January 21 convergence, independent minima and qualified compromise | `convergence_2020-01-21` |
 
-The comparison figures focus on the three primary coursework methods. The analysis tables retain the scenario-aware control. Each plot shows total cost, mean daily peak and total undelivered energy for the same cohort.
+The comparison figures focus on the three primary coursework methods. The analysis tables retain the scenario-aware control. Each comparison figure shows total cost, mean daily peak and total undelivered energy for the same cohort.
 
 ## Stage 8 — Rich terminal coursework demonstration
 
@@ -419,11 +470,26 @@ Run the following commands from the repository root, with the experiment files p
 source .venv/bin/activate
 python -m pip install -r requirements-terminal.txt
 python scripts/terminal_demo.py
+python scripts/terminal_demo.py --show-control
+python scripts/terminal_demo.py --version original
+python scripts/terminal_demo.py --version original --show-control
 ```
+
+Version 4 is the default and can also be selected with `--version v4`. The optional `--show-control` column adds ML + Scenario-aware Greedy to Sections 3 and 7. This control uses the same departure scenarios as DEAP, so you can discuss how schedule optimization affects the results when uncertainty information is shared. The demo checks the fitted pipeline, driver history where applicable, forecast values, sampled residuals, fixed blocks, selected Pareto objectives and comparison totals for the chosen version. Only the selected date runs live.
 
 Press **Enter** for January 21, 2020, or type another listed date or menu number. Press **Enter** between sections and **Ctrl+C** to exit.
 
-The default date has 16 EVs. The live DEAP run selected Pareto schedule **#91** from 99 final alternatives. It produced USD 53.21 expected cost, 46.44 kW expected peak, 47.33 kWh expected undelivered energy and 84.58% expected fulfillment, with zero constraint violations.
+January 21 has 16 EVs. The Version 4 selection file identifies **#77** among 97 Pareto solutions. Of these, 19 met the ML + Greedy fulfillment threshold. The verified live schedule has USD 45.80 expected cost, 49.80 kW expected peak, 66.92 kWh expected undelivered energy and 78.19% expected fulfillment, with zero violations. Original mode reproduces **#91** among 99 alternatives. Each run reads the saved ID from its own selection file and checks the chromosome, individual charging blocks and expected objectives.
+
+Section 2 separates the selected day's planning inputs from the **SAVED** prediction evaluation across all 588 test sessions.
+
+| Departure estimate | MAE (min) | Within 60 minutes |
+| --- | ---: | ---: |
+| Version 4 Random Forest | 109.50 | 53.23% |
+| Driver-stated departure | 216.12 | 26.87% |
+| Driver-specific median | 105.62 | 56.97% |
+
+MAE averages absolute departure errors. The percentage counts estimates at most 60 minutes from recorded departure. **Energy fulfillment** measures the percentage of requested kWh that charging delivered. The original RF achieved 125.31 minutes and 47.11% within 60 minutes. Its evaluation stores MAE, and the demo calculates the 60-minute percentage from its saved test predictions. Only Version 4 has a saved driver-specific median evaluation.
 
 1. **Scheduling instance** shows the morning roster, tariffs, power limits and uncertainty sample size.
 2. **Vehicle inputs** checks the fitted Random Forest against the saved predictions. All local times use Los Angeles time.
@@ -431,6 +497,6 @@ The default date has 16 EVs. The live DEAP run selected Pareto schedule **#91** 
 4. **Live timetable** runs the same DEAP optimizer and scenario simulator and checks the chosen allocation against the saved DEAP experiment.
 5. **Charging matrix** shows full and partial charging, average and instantaneous peak station power, and the 60 kW limit.
 6. **Optimization summary** shows the chromosome, population, generation count, Pareto selection, constraints and objective changes relative to ML + Greedy.
-7. **Overall results** presents the saved three-method comparisons across 37 dates and 588 sessions.
+7. **Overall results** shows the saved expected and recorded comparisons across all 37 dates and 588 sessions for the active version.
 
 EV numbers follow chromosome order throughout the walkthrough. The timetable is sorted by start time, and a zero gene identifies an unscheduled vehicle. Recorded outcomes appear in the comparison tables after the original experiment's schedule selection.
